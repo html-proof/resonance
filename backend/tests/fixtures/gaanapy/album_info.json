@@ -1,0 +1,66 @@
+[
+ {
+  "seokey": "tyler-herro",
+  "album_id": "3487503",
+  "title": "Tyler Herro",
+  "artists": "Jack Harlow",
+  "artist_seokeys": "jack-harlow",
+  "artist_ids": "817522",
+  "duration": "156",
+  "is_explicit": true,
+  "language": "English",
+  "label": "Generation Now/Atlantic",
+  "track_count": "1",
+  "release_date": "2020-10-22",
+  "play_count": "<100K",
+  "favorite_count": "16",
+  "album_url": "https://gaana.com/album/tyler-herro",
+  "images": {
+   "urls": {
+    "large_artwork": "https://a10.gaanacdn.com/gn_img/albums/4Z9bqo3yQn/Z9bq2AG1Ky/size_l.jpg",
+    "medium_artwork": "https://a10.gaanacdn.com/gn_img/albums/4Z9bqo3yQn/Z9bq2AG1Ky/size_m.jpg",
+    "small_artwork": "https://a10.gaanacdn.com/gn_img/albums/4Z9bqo3yQn/Z9bq2AG1Ky/size_s.jpg"
+   }
+  },
+  "tracks": [
+   {
+    "seokey": "tyler-herro",
+    "album_seokey": "tyler-herro",
+    "track_id": "32408795",
+    "title": "Tyler Herro",
+    "artists": "Jack Harlow",
+    "artist_seokeys": "jack-harlow",
+    "artist_ids": "817522",
+    "artist_image": "https://a10.gaanacdn.com/gn_img/artists/XYybzrb2gz/Yybzn4Bgb2/size_m_1607927137.webp",
+    "album": "Tyler Herro",
+    "album_id": "3487503",
+    "duration": "156",
+    "popularity": "18882~18882",
+    "genres": "Hip Hop",
+    "is_explicit": true,
+    "language": "English",
+    "label": "Generation Now/Atlantic",
+    "release_date": "2020-10-21",
+    "play_count": "<100K",
+    "favorite_count": 254,
+    "song_url": "https://gaana.com/song/tyler-herro",
+    "album_url": "https://gaana.com/album/tyler-herro",
+    "images": {
+     "urls": {
+      "large_artwork": "https://a10.gaanacdn.com/gn_img/albums/4Z9bqo3yQn/Z9bq2AG1Ky/size_l.jpg",
+      "medium_artwork": "https://a10.gaanacdn.com/gn_img/albums/4Z9bqo3yQn/Z9bq2AG1Ky/size_m.jpg",
+      "small_artwork": "https://a10.gaanacdn.com/gn_img/albums/4Z9bqo3yQn/Z9bq2AG1Ky/size_s.jpg"
+     }
+    },
+    "stream_urls": {
+     "urls": {
+      "very_high_quality": "https://stream.example.invalid/hls/32408795/very_high_quality.m3u8?hdnts=fixture",
+      "high_quality": "https://stream.example.invalid/hls/32408795/high_quality.m3u8?hdnts=fixture",
+      "medium_quality": "https://stream.example.invalid/hls/32408795/medium_quality.m3u8?hdnts=fixture",
+      "low_quality": "https://stream.example.invalid/hls/32408795/low_quality.m3u8?hdnts=fixture"
+     }
+    }
+   }
+  ]
+ }
+]

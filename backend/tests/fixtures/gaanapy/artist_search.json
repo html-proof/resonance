@@ -1,0 +1,34 @@
+[
+ {
+  "seokey": "jack-harlow",
+  "artist_id": "817522",
+  "name": "Jack Harlow",
+  "song_count": "322",
+  "album_count": "211",
+  "favorite_count": "18876",
+  "artist_url": "https://gaana.com/artist/jack-harlow",
+  "images": {
+   "urls": {
+    "large_artwork": "https://a10.gaanacdn.com/gn_img/artists/XYybzrb2gz/Yybzn4Bgb2/size_l_1607927137.webp",
+    "medium_artwork": "https://a10.gaanacdn.com/gn_img/artists/XYybzrb2gz/Yybzn4Bgb2/size_m_1607927137.webp",
+    "small_artwork": "https://a10.gaanacdn.com/gn_img/artists/XYybzrb2gz/Yybzn4Bgb2/size_s_1607927137.webp"
+   }
+  }
+ },
+ {
+  "seokey": "g-eazy-x-jack-harlow",
+  "artist_id": "7346196",
+  "name": "G-Eazy x Jack Harlow",
+  "song_count": "1",
+  "album_count": "0",
+  "favorite_count": "0",
+  "artist_url": "https://gaana.com/artist/g-eazy-x-jack-harlow",
+  "images": {
+   "urls": {
+    "large_artwork": "https://a10.gaanacdn.com/gn_img/artists/0wrb4kNWLg/rb4qRwQMKL/size_l.jpg",
+    "medium_artwork": "https://a10.gaanacdn.com/gn_img/artists/0wrb4kNWLg/rb4qRwQMKL/size_m.jpg",
+    "small_artwork": "https://a10.gaanacdn.com/gn_img/artists/0wrb4kNWLg/rb4qRwQMKL/size_s.jpg"
+   }
+  }
+ }
+]

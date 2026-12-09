@@ -1,0 +1,16 @@
+{
+ "detail": [
+  {
+   "type": "string_pattern_mismatch",
+   "loc": [
+    "query",
+    "query"
+   ],
+   "msg": "String should match pattern '^[a-zA-Z0-9\\s\\-'.&]+$'",
+   "input": "<bad>",
+   "ctx": {
+    "pattern": "^[a-zA-Z0-9\\s\\-'.&]+$"
+   }
+  }
+ ]
+}

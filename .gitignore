@@ -1,0 +1,8 @@
+# Rust build output
+target/
+**/*.rs.bk
+
+# Local configuration and secrets
+.env
+.env.*
+!.env.example

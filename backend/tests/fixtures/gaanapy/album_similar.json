@@ -1,0 +1,74 @@
+[
+ {
+  "seokey": "industry-baby-20",
+  "album_id": "4762853",
+  "title": "INDUSTRY BABY 2.0",
+  "artists": "Lil Nas X, Jack Harlow",
+  "artist_seokeys": "",
+  "artist_ids": "",
+  "duration": "441",
+  "is_explicit": false,
+  "language": "English",
+  "label": "Columbia",
+  "track_count": "2",
+  "release_date": "2021-10-09",
+  "play_count": "",
+  "favorite_count": "216",
+  "album_url": "https://gaana.com/album/industry-baby-20",
+  "images": {
+   "urls": {
+    "large_artwork": "http://a10.gaanacdn.com/images/albums/53/4762853/crop_80x80_4762853.jpg",
+    "medium_artwork": "http://a10.gaanacdn.com/images/albums/53/4762853/crop_80x80_4762853.jpg",
+    "small_artwork": "http://a10.gaanacdn.com/images/albums/53/4762853/crop_80x80_4762853.jpg"
+   }
+  }
+ },
+ {
+  "seokey": "industry-baby",
+  "album_id": "4441426",
+  "title": "INDUSTRY BABY",
+  "artists": "Lil Nas X, Jack Harlow",
+  "artist_seokeys": "",
+  "artist_ids": "",
+  "duration": "214",
+  "is_explicit": false,
+  "language": "English",
+  "label": "Columbia",
+  "track_count": "1",
+  "release_date": "2021-07-23",
+  "play_count": "",
+  "favorite_count": "2282",
+  "album_url": "https://gaana.com/album/industry-baby",
+  "images": {
+   "urls": {
+    "large_artwork": "http://a10.gaanacdn.com/images/albums/26/4441426/crop_80x80_4441426.jpg",
+    "medium_artwork": "http://a10.gaanacdn.com/images/albums/26/4441426/crop_80x80_4441426.jpg",
+    "small_artwork": "http://a10.gaanacdn.com/images/albums/26/4441426/crop_80x80_4441426.jpg"
+   }
+  }
+ },
+ {
+  "seokey": "i-won-english-2021",
+  "album_id": "4230893",
+  "title": "I Won",
+  "artists": "Ty Dolla $ign, Jack Harlow, 24KGoldn",
+  "artist_seokeys": "",
+  "artist_ids": "",
+  "duration": "175",
+  "is_explicit": false,
+  "language": "English",
+  "label": "Warner Music Group",
+  "track_count": "1",
+  "release_date": "2021-06-04",
+  "play_count": "",
+  "favorite_count": "190",
+  "album_url": "https://gaana.com/album/i-won-english-2021",
+  "images": {
+   "urls": {
+    "large_artwork": "http://a10.gaanacdn.com/images/albums/93/4230893/crop_80x80_4230893.jpg",
+    "medium_artwork": "http://a10.gaanacdn.com/images/albums/93/4230893/crop_80x80_4230893.jpg",
+    "small_artwork": "http://a10.gaanacdn.com/images/albums/93/4230893/crop_80x80_4230893.jpg"
+   }
+  }
+ }
+]
