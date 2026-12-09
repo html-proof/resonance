@@ -207,6 +207,16 @@ jobs:
           cluster_name: resonance-ci
           wait: 120s
 
+      # instabox runner kernels lack the iptables "statistic" match, which
+      # kube-proxy uses to spread a Service over several pods. One such rule
+      # fails the whole iptables-restore, so no Service is routed (cluster DNS
+      # included). CoreDNS is the only Service here with more than one pod;
+      # at one replica kube-proxy no longer needs the match.
+      - name: Run CoreDNS as one replica
+        run: |
+          kubectl -n kube-system scale deployment/coredns --replicas=1
+          kubectl -n kube-system rollout status deployment/coredns --timeout=2m
+
       - name: Deploy to kind
         run: |
           kind load docker-image resonance-api:ci resonance-gaanapy:ci --name resonance-ci
