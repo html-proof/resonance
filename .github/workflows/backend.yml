@@ -30,7 +30,7 @@ jobs:
     name: fmt and clippy
     runs-on: instabox-medium
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
@@ -63,7 +63,7 @@ jobs:
       # Each #[sqlx::test] creates its own database on this server.
       DATABASE_URL: postgres://resonance:resonance_ci@localhost:5432/resonance
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
