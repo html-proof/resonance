@@ -6,3 +6,13 @@ target/
 .env
 .env.*
 !.env.example
+secrets.env
+*.secret.env
+kubeconfig
+*.kubeconfig
+
+# Rendered Kubernetes releases (contain generated Secrets).
+/deploy/k8s/.release/
+
+# Licensed media served by the bundled nginx (operator-provided).
+/media/

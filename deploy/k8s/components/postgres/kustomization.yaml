@@ -1,0 +1,10 @@
+# In-cluster PostgreSQL 17 (single instance, one PersistentVolumeClaim).
+# Fine for evaluation and small installs; prefer a managed database with
+# backups for production. Needs the resonance-postgres Secret
+# (POSTGRES_PASSWORD), which deploy/k8s/release.sh generates.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+  - postgres.yaml
+patches:
+  - path: api-wait-for-postgres.yaml

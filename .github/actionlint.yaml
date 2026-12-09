@@ -1,0 +1,8 @@
+# Runner labels served by instabox (GitHub App), for actionlint.
+self-hosted-runner:
+  labels:
+    - instabox-small
+    - instabox-medium
+    - instabox-large
+    - instabox-xlarge
+    - instabox-2xlarge

@@ -1,0 +1,8 @@
+# Default-deny ingress for the namespace, then only the paths Resonance uses:
+# Gateway -> api -> {gaanapy, redis, postgres}. Label the namespace where
+# the Gateway's proxies run with resonance-ingress=allowed:
+#   kubectl label namespace <gateway-namespace> resonance-ingress=allowed
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+  - network-policies.yaml

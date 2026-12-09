@@ -1,0 +1,26 @@
+# Production: managed PostgreSQL (DATABASE_URL secret), autoscaled API,
+# GaanaPy x2, default-deny network policies, and an HTTPRoute that attaches
+# to an existing Gateway API Gateway. Add ../../components/postgres to the
+# components list to run PostgreSQL in the cluster instead.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: resonance
+resources:
+  - ../../base
+  - autoscaling.yaml
+  - httproute.yaml
+components:
+  - ../../components/network-policies
+configMapGenerator:
+  - name: resonance-config
+    behavior: merge
+    envs:
+      - config.env
+patches:
+  - target:
+      kind: Deployment
+      name: gaanapy
+    patch: |-
+      - op: replace
+        path: /spec/replicas
+        value: 2

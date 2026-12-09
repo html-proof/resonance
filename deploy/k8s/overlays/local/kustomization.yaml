@@ -1,0 +1,23 @@
+# Single-node clusters (kind, k3d, Docker Desktop) and the CI smoke test:
+# in-cluster PostgreSQL, one API replica, HTTP cookies, Swagger UI.
+# Reach it with: kubectl -n resonance port-forward svc/api 8080:8080
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: resonance
+resources:
+  - ../../base
+components:
+  - ../../components/postgres
+configMapGenerator:
+  - name: resonance-config
+    behavior: merge
+    envs:
+      - config.env
+patches:
+  - target:
+      kind: StatefulSet
+      name: postgres
+    patch: |-
+      - op: replace
+        path: /spec/volumeClaimTemplates/0/spec/resources/requests/storage
+        value: 1Gi

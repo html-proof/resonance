@@ -1,0 +1,30 @@
+# The API exits if it cannot reach PostgreSQL at startup, and the headless
+# postgres Service has no DNS record until postgres-0 is ready. Waiting here
+# avoids a crash loop (and its growing restart back-off) on first install.
+# --username is required: uid 10001 has no passwd entry for libpq to default to.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api
+spec:
+  template:
+    spec:
+      initContainers:
+        - name: wait-for-postgres
+          image: postgres:17-alpine
+          command:
+            - sh
+            - -c
+            - until pg_isready --host=postgres --port=5432 --username=resonance --dbname=resonance --quiet; do sleep 2; done
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              memory: 64Mi

@@ -10,11 +10,17 @@ Last updated: 2026-12-10.
   - Provider image URLs are upgraded to HTTPS. Playback sessions report `up_next_total` next to the 20-song `up_next` preview.
   - Docker image `backend/Dockerfile` builds. A live smoke test (`register → search → song → album → artist → charts → playlists → favourites → playback → history → recommendations`) passed 33/33 against a real GaanaPy.
 - **GaanaPy image** (`infrastructure/gaanapy/Dockerfile`): pinned to commit `64bf3be`, runs as non-root, includes a health check.
+- **Docker Compose** (`docker-compose.yml`, `.env.example`, `infrastructure/nginx/`): PostgreSQL, Redis, GaanaPy, API and nginx. All are hardened (read-only root, no capabilities), and the databases sit on an internal-only network. nginx publishes only `/api/`, `/health` and `/docs`, a short landing page at `/` linking to them, and `secure_link` media when `PLAYBACK_MODE=secure_link`. Verified locally: every service healthy, `deploy/smoke-test.sh` passes (health, register, `/auth/me`), other paths 404.
+- **Kubernetes** (`deploy/k8s/`): Kustomize base with `local` (in-cluster PostgreSQL) and `production` (managed PostgreSQL, Gateway API HTTPRoute, HPA, PDBs, default-deny network policies) overlays. The namespace enforces pod-security `restricted`. `release.sh` pins images and generates Secrets into the git-ignored `.release/`.
+  - Verified on k3s v1.36.7 in Docker: local overlay rollout with 0 restarts and the smoke test passing, also with the network policies added (pods other than the API are refused by Postgres, Redis and GaanaPy).
+  - The production release passes a server-side dry run with Gateway API v1.7.0 CRDs. kubeconform validates every rendered overlay.
+- **CI/CD** (`.github/workflows/delivery.yml`, on `instabox-medium` runners): build both images once, Trivy gate, actionlint plus kubeconform, Compose and kind smoke tests, the Backend workflow (now `workflow_call`), push the tested images to GHCR on `main` and `v*`, then deploy to the `production` environment when `KUBE_CONFIG` is set. Actions are pinned by SHA, and Dependabot is configured. actionlint and shellcheck are clean locally. The workflow itself has not run on GitHub yet. See `docs/deployment.md`.
 
 ## In progress / next
 
 1. Android app (`android/`).
-2. `docker-compose.yml`, nginx (`secure_link` media location), CI workflows, docs, README, Makefile.
+2. README, Makefile.
+3. Trivy reports fixable HIGH (not CRITICAL) findings: Debian packages in both base images (CI now pulls fresh bases) and `msgpack` 1.1.2 in GaanaPy's pinned requirements.
 
 ## Removed
 
