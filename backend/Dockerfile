@@ -5,13 +5,19 @@ WORKDIR /app
 ENV CARGO_TERM_COLOR=never
 
 # Build dependencies first so source changes do not invalidate this layer.
+# The stub sources use no crates, so cargo's unused_dependencies lint would
+# flag real dependencies; it is allowed for this step only (this assumes
+# Cargo.toml has no [lints.cargo] table of its own) and the untouched
+# manifest is copied back before the real build.
 COPY Cargo.toml Cargo.lock ./
 RUN mkdir src \
     && echo 'fn main() {}' > src/main.rs \
     && touch src/lib.rs \
+    && printf '\n[lints.cargo]\nunused_dependencies = "allow"\n' >> Cargo.toml \
     && cargo build --release --locked \
     && rm -rf src
 
+COPY Cargo.toml ./
 COPY migrations ./migrations
 COPY src ./src
 RUN touch src/main.rs src/lib.rs && cargo build --release --locked --bin resonance-api

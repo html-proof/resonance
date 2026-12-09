@@ -1,0 +1,21 @@
+# Resonance API, GaanaPy and Redis. PostgreSQL is either a managed database
+# (DATABASE_URL in the resonance-secrets Secret) or components/postgres.
+#
+# The resonance-secrets Secret is not part of this tree: deploy through
+# deploy/k8s/release.sh, which generates it (see docs/deployment.md).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: resonance
+labels:
+  - pairs:
+      app.kubernetes.io/part-of: resonance
+    includeSelectors: false
+resources:
+  - namespace.yaml
+  - api.yaml
+  - gaanapy.yaml
+  - redis.yaml
+configMapGenerator:
+  - name: resonance-config
+    envs:
+      - config.env

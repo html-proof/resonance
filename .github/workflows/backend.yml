@@ -1,11 +1,9 @@
 name: Backend
 
+# Pushes to main and v* tags run this through the Delivery workflow
+# (workflow_call), which publishes images only after it passes.
 on:
-  push:
-    branches: [main]
-    paths:
-      - "backend/**"
-      - ".github/workflows/backend.yml"
+  workflow_call:
   pull_request:
     paths:
       - "backend/**"

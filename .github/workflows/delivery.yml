@@ -1,0 +1,422 @@
+name: Delivery
+
+# Container images -> Docker Compose and Kubernetes checks -> GHCR -> cluster.
+#
+#   images   builds resonance-api and resonance-gaanapy once and scans them
+#   verify   lints the workflows, validates the Kubernetes manifests, then
+#            runs both deployments for real: Docker Compose (nginx in front)
+#            and a kind cluster (deploy/k8s/overlays/local), each with
+#            deploy/smoke-test.sh
+#   backend  fmt, clippy and tests (the Backend workflow, reused)
+#   publish  pushes the exact images that passed, on main and v* tags
+#   deploy   rolls them out to the production cluster, when the production
+#            environment has a KUBE_CONFIG secret (see docs/deployment.md)
+#
+# Every job runs on an instabox box (one box start per job).
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+    paths:
+      - "backend/**"
+      - "infrastructure/**"
+      - "deploy/**"
+      - "docker-compose.yml"
+      - ".env.example"
+      - ".github/workflows/delivery.yml"
+      - ".github/workflows/backend.yml"
+  pull_request:
+    paths:
+      - "backend/**"
+      - "infrastructure/**"
+      - "deploy/**"
+      - "docker-compose.yml"
+      - ".env.example"
+      - ".github/workflows/delivery.yml"
+      - ".github/workflows/backend.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: delivery-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  KUBECTL_VERSION: v1.36.1
+  KIND_VERSION: v0.33.0
+  KUBECONFORM_IMAGE: ghcr.io/yannh/kubeconform:v0.8.0
+  ACTIONLINT_IMAGE: rhysd/actionlint:1.7.12
+  TRIVY_IMAGE: aquasec/trivy:0.77.0
+
+jobs:
+  images:
+    name: Build and scan images
+    runs-on: instabox-medium
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Prepare output directory
+        run: mkdir -p "$RUNNER_TEMP/images"
+
+      - name: Build resonance-api
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: backend
+          pull: true
+          tags: resonance-api:ci
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.title=resonance-api
+          outputs: type=docker,dest=${{ runner.temp }}/images/resonance-api.tar
+          provenance: false
+          sbom: false
+          cache-from: type=gha,scope=resonance-api
+          cache-to: type=gha,mode=max,scope=resonance-api
+
+      - name: Build resonance-gaanapy
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: infrastructure/gaanapy
+          pull: true
+          tags: resonance-gaanapy:ci
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.title=resonance-gaanapy
+          outputs: type=docker,dest=${{ runner.temp }}/images/resonance-gaanapy.tar
+          provenance: false
+          sbom: false
+          cache-from: type=gha,scope=resonance-gaanapy
+          cache-to: type=gha,mode=max,scope=resonance-gaanapy
+
+      # Lists HIGH and CRITICAL findings; fails only on CRITICAL ones that
+      # already have a fixed package (rebuilding picks the fix up).
+      - name: Scan images (Trivy)
+        run: |
+          for image in resonance-api resonance-gaanapy; do
+            echo "::group::$image"
+            docker run --rm -v "$RUNNER_TEMP/images:/images:ro" -v trivy-cache:/root/.cache \
+              "$TRIVY_IMAGE" image --input "/images/$image.tar" --scanners vuln \
+              --severity HIGH,CRITICAL --ignore-unfixed --no-progress --exit-code 0
+            docker run --rm -v "$RUNNER_TEMP/images:/images:ro" -v trivy-cache:/root/.cache \
+              "$TRIVY_IMAGE" image --input "/images/$image.tar" --scanners vuln \
+              --severity CRITICAL --ignore-unfixed --no-progress --quiet --exit-code 1
+            echo "::endgroup::"
+          done
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: images
+          path: ${{ runner.temp }}/images/*.tar
+          retention-days: 3
+          compression-level: 1
+          if-no-files-found: error
+
+  verify:
+    name: Verify Compose and Kubernetes
+    needs: images
+    runs-on: instabox-medium
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Lint workflows (actionlint)
+        run: docker run --rm -v "$PWD:/repo:ro" -w /repo "$ACTIONLINT_IMAGE" -color
+
+      - uses: azure/setup-kubectl@bda439f5f36b99b262ebdcd3613869bddb064c8e # v5.2.0
+        with:
+          version: ${{ env.KUBECTL_VERSION }}
+
+      - name: Validate Kubernetes manifests
+        run: |
+          rendered="$RUNNER_TEMP/rendered"
+          mkdir -p "$rendered"
+          for overlay in local production; do
+            kubectl kustomize "deploy/k8s/overlays/$overlay" >"$rendered/$overlay.yaml"
+          done
+          # Exercise release.sh with throwaway values, as the deploy job runs it.
+          RESONANCE_JWT_SECRET="$(openssl rand -hex 32)" \
+          RESONANCE_DATABASE_URL="postgres://resonance:ci@db.invalid:5432/resonance" \
+          RESONANCE_HOST=resonance.example.com \
+          RESONANCE_CORS_ALLOWED_ORIGINS=https://resonance.example.com \
+          API_IMAGE="ghcr.io/example/resonance-api@sha256:$(printf '0%.0s' {1..64})" \
+          GAANAPY_IMAGE="ghcr.io/example/resonance-gaanapy:sha-0000000" \
+            bash deploy/k8s/release.sh production
+          kubectl kustomize deploy/k8s/.release/production >"$rendered/production-release.yaml"
+          rm -rf deploy/k8s/.release/production
+          docker run --rm -v "$rendered:/rendered:ro" "$KUBECONFORM_IMAGE" \
+            -strict -summary \
+            -schema-location default \
+            -schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json' \
+            /rendered
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: images
+          path: ${{ runner.temp }}/images
+
+      - name: Load images
+        run: |
+          for archive in "$RUNNER_TEMP"/images/*.tar; do
+            docker load --input "$archive"
+          done
+
+      - name: Docker Compose smoke test
+        env:
+          API_IMAGE: resonance-api:ci
+          GAANAPY_IMAGE: resonance-gaanapy:ci
+        run: |
+          umask 077
+          {
+            echo "POSTGRES_PASSWORD=$(openssl rand -hex 24)"
+            echo "JWT_SECRET=$(openssl rand -hex 32)"
+            echo "HTTP_PORT=18080"
+          } >.env
+          # api and gaanapy are the loaded archives; only nginx is built here.
+          docker compose build nginx
+          docker compose up --detach --no-build --wait --wait-timeout 300
+          bash deploy/smoke-test.sh http://127.0.0.1:18080
+
+      - name: Compose diagnostics
+        if: failure()
+        run: |
+          docker compose ps --all || true
+          docker compose logs --no-color --tail 200 || true
+
+      - name: Stop Docker Compose
+        if: always()
+        run: |
+          docker compose down --volumes --remove-orphans || true
+          rm -f .env
+
+      - uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
+        with:
+          version: ${{ env.KIND_VERSION }}
+          kubectl_version: ${{ env.KUBECTL_VERSION }}
+          cluster_name: resonance-ci
+          wait: 120s
+
+      # instabox runner kernels lack the iptables "statistic" match, which
+      # kube-proxy uses to spread a Service over several pods. One such rule
+      # fails the whole iptables-restore, so no Service is routed (cluster DNS
+      # included). CoreDNS is the only Service here with more than one pod;
+      # at one replica kube-proxy no longer needs the match.
+      - name: Run CoreDNS as one replica
+        run: |
+          kubectl -n kube-system scale deployment/coredns --replicas=1
+          kubectl -n kube-system rollout status deployment/coredns --timeout=2m
+
+      - name: Deploy to kind
+        run: |
+          kind load docker-image resonance-api:ci resonance-gaanapy:ci --name resonance-ci
+          API_IMAGE=resonance-api:ci GAANAPY_IMAGE=resonance-gaanapy:ci bash deploy/k8s/release.sh local
+          kubectl apply -k deploy/k8s/.release/local
+          kubectl -n resonance rollout status statefulset/postgres --timeout=5m
+          for deployment in redis gaanapy api; do
+            kubectl -n resonance rollout status "deployment/$deployment" --timeout=5m
+          done
+
+      - name: Kubernetes smoke test
+        run: |
+          kubectl -n resonance port-forward svc/api 18081:8080 >"$RUNNER_TEMP/port-forward.log" 2>&1 &
+          trap 'kill %1' EXIT
+          bash deploy/smoke-test.sh http://127.0.0.1:18081
+
+      - name: Kubernetes diagnostics
+        if: failure()
+        run: |
+          kubectl get nodes -o wide || true
+          echo "::group::kube-system"
+          kubectl -n kube-system get pods -o wide || true
+          kubectl -n kube-system logs -l k8s-app=kube-dns --prefix --tail 100 || true
+          kubectl -n kube-system logs -l k8s-app=kube-proxy --prefix --tail 100 || true
+          echo "::endgroup::"
+          kubectl -n resonance get all,pvc,endpointslices,events -o wide || true
+          kubectl -n resonance describe pods || true
+          kubectl -n resonance logs deployment/api -c wait-for-postgres --tail 50 || true
+          kubectl -n resonance logs deployment/api -c api --tail 200 || true
+          for app in gaanapy redis postgres; do
+            kubectl -n resonance logs -l "app.kubernetes.io/name=$app" --all-containers --prefix --tail 200 || true
+          done
+          # Name lookups and connections from inside the cluster (the running
+          # GaanaPy pod): by Service name, to the DNS server, and to the
+          # PostgreSQL pod IP directly, to tell DNS from Service routing.
+          postgres_ip="$(kubectl -n resonance get pod postgres-0 -o jsonpath='{.status.podIP}' || true)"
+          kubectl -n resonance exec -i deployment/gaanapy -- python - "$postgres_ip" <<'EOF' || true
+          import socket
+          import sys
+
+          resolv = open("/etc/resolv.conf").read()
+          print(resolv)
+          checks = [("postgres", 5432), ("redis", 6379), ("gaanapy", 8000),
+                    ("kubernetes.default.svc.cluster.local", 443)]
+          checks += [(line.split()[1], 53) for line in resolv.splitlines()
+                     if line.startswith("nameserver")]
+          if len(sys.argv) > 1 and sys.argv[1]:
+              checks.append((sys.argv[1], 5432))
+          for host, port in checks:
+              try:
+                  addrs = sorted({a[4][0] for a in socket.getaddrinfo(host, port, proto=socket.IPPROTO_TCP)})
+              except OSError as e:
+                  print(f"{host}: name lookup failed: {e}")
+                  continue
+              for addr in addrs:
+                  try:
+                      socket.create_connection((addr, port), timeout=3).close()
+                      print(f"{host} -> {addr}:{port} connected")
+                  except OSError as e:
+                      print(f"{host} -> {addr}:{port} failed: {e}")
+          EOF
+
+  backend:
+    name: Backend
+    # Pull requests already run the Backend workflow on their own.
+    if: github.event_name != 'pull_request'
+    uses: ./.github/workflows/backend.yml
+
+  publish:
+    name: Publish images
+    needs: [images, verify, backend]
+    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: instabox-medium
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      api: ${{ steps.push.outputs.api }}
+      gaanapy: ${{ steps.push.outputs.gaanapy }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: images
+          path: ${{ runner.temp }}/images
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Pushes the archives that passed `verify` instead of rebuilding them.
+      - name: Push the tested images
+        id: push
+        run: |
+          registry="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}"
+          tags=("sha-${GITHUB_SHA::7}")
+          if [[ "$GITHUB_REF" == refs/heads/main ]]; then
+            tags+=(main latest)
+          elif [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            tags+=("${GITHUB_REF_NAME#v}")
+          fi
+          {
+            echo "### Published images"
+            echo
+          } >>"$GITHUB_STEP_SUMMARY"
+          for image in resonance-api resonance-gaanapy; do
+            docker load --input "$RUNNER_TEMP/images/$image.tar"
+            for tag in "${tags[@]}"; do
+              docker tag "$image:ci" "$registry/$image:$tag"
+              docker push --quiet "$registry/$image:$tag"
+            done
+            reference="$(docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$registry/$image:${tags[0]}" \
+              | grep -m1 "^$registry/$image@sha256:")"
+            [[ "$reference" =~ @sha256:[a-f0-9]{64}$ ]] || { echo "::error::no digest for $image"; exit 1; }
+            echo "${image#resonance-}=$reference" >>"$GITHUB_OUTPUT"
+            echo "- \`$reference\` (tags: ${tags[*]})" >>"$GITHUB_STEP_SUMMARY"
+          done
+
+  deploy:
+    name: Deploy to production
+    needs: publish
+    runs-on: instabox-medium
+    timeout-minutes: 20
+    environment: production
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
+    steps:
+      - name: Check for a cluster
+        id: cluster
+        env:
+          KUBE_CONFIG: ${{ secrets.KUBE_CONFIG }}
+        run: |
+          if [[ -n "$KUBE_CONFIG" ]]; then
+            echo "configured=true" >>"$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >>"$GITHUB_OUTPUT"
+            echo "::notice title=Deployment skipped::The production environment has no KUBE_CONFIG secret. See docs/deployment.md."
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.cluster.outputs.configured == 'true'
+        with:
+          persist-credentials: false
+
+      - uses: azure/setup-kubectl@bda439f5f36b99b262ebdcd3613869bddb064c8e # v5.2.0
+        if: steps.cluster.outputs.configured == 'true'
+        with:
+          version: ${{ env.KUBECTL_VERSION }}
+
+      - name: Write kubeconfig
+        if: steps.cluster.outputs.configured == 'true'
+        env:
+          KUBE_CONFIG: ${{ secrets.KUBE_CONFIG }}
+        run: |
+          umask 077
+          printf '%s' "$KUBE_CONFIG" | base64 --decode >"$RUNNER_TEMP/kubeconfig"
+          echo "KUBECONFIG=$RUNNER_TEMP/kubeconfig" >>"$GITHUB_ENV"
+
+      - name: Render release
+        if: steps.cluster.outputs.configured == 'true'
+        env:
+          API_IMAGE: ${{ needs.publish.outputs.api }}
+          GAANAPY_IMAGE: ${{ needs.publish.outputs.gaanapy }}
+          RESONANCE_JWT_SECRET: ${{ secrets.RESONANCE_JWT_SECRET }}
+          RESONANCE_DATABASE_URL: ${{ secrets.RESONANCE_DATABASE_URL }}
+          RESONANCE_POSTGRES_PASSWORD: ${{ secrets.RESONANCE_POSTGRES_PASSWORD }}
+          RESONANCE_PLAYBACK_SIGNING_SECRET: ${{ secrets.RESONANCE_PLAYBACK_SIGNING_SECRET }}
+          RESONANCE_HOST: ${{ vars.RESONANCE_HOST }}
+          RESONANCE_GATEWAY_NAME: ${{ vars.RESONANCE_GATEWAY_NAME }}
+          RESONANCE_GATEWAY_NAMESPACE: ${{ vars.RESONANCE_GATEWAY_NAMESPACE }}
+          RESONANCE_CORS_ALLOWED_ORIGINS: ${{ vars.RESONANCE_CORS_ALLOWED_ORIGINS }}
+        run: bash deploy/k8s/release.sh production
+
+      - name: Apply
+        id: apply
+        if: steps.cluster.outputs.configured == 'true'
+        run: kubectl apply -k deploy/k8s/.release/production
+
+      - name: Wait for rollout
+        if: steps.cluster.outputs.configured == 'true'
+        run: |
+          for deployment in redis gaanapy api; do
+            kubectl -n resonance rollout status "deployment/$deployment" --timeout=10m
+          done
+
+      - name: Roll back
+        if: failure() && steps.apply.outcome == 'success'
+        run: |
+          kubectl -n resonance rollout undo deployment/api || true
+          kubectl -n resonance rollout undo deployment/gaanapy || true
+
+      - name: Smoke test
+        if: steps.cluster.outputs.configured == 'true' && vars.RESONANCE_HOST != ''
+        env:
+          RESONANCE_HOST: ${{ vars.RESONANCE_HOST }}
+        run: bash deploy/smoke-test.sh "https://$RESONANCE_HOST" --skip-register
+
+      - name: Remove credentials
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/kubeconfig" deploy/k8s/.release

@@ -1,0 +1,30 @@
+# Public route to the API. release.sh sets the host name and parent Gateway
+# from RESONANCE_HOST, RESONANCE_GATEWAY_NAME and RESONANCE_GATEWAY_NAMESPACE.
+# The Gateway's listener must allow routes from the resonance namespace, and
+# its data-plane namespace must carry the label resonance-ingress=allowed
+# (see components/network-policies).
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: api
+spec:
+  parentRefs:
+    - name: gateway
+      namespace: gateway-system
+  hostnames:
+    - resonance.example.com
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /api
+      filters:
+        # The API prefers X-Real-IP; a client must not be able to set it.
+        # It then uses the right-most X-Forwarded-For entry, which the
+        # Gateway appends.
+        - type: RequestHeaderModifier
+          requestHeaderModifier:
+            remove: ["X-Real-IP"]
+      backendRefs:
+        - name: api
+          port: 8080
