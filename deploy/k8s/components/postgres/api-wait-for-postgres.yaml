@@ -15,7 +15,7 @@ spec:
           command:
             - sh
             - -c
-            - until pg_isready --host=postgres --port=5432 --username=resonance --dbname=resonance --quiet; do sleep 2; done
+            - until pg_isready --host=postgres --port=5432 --username=resonance --dbname=resonance; do sleep 2; done
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

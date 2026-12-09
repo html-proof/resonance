@@ -226,11 +226,48 @@ jobs:
       - name: Kubernetes diagnostics
         if: failure()
         run: |
-          kubectl -n resonance get all,pvc,events -o wide || true
+          kubectl get nodes -o wide || true
+          echo "::group::kube-system"
+          kubectl -n kube-system get pods -o wide || true
+          kubectl -n kube-system logs -l k8s-app=kube-dns --prefix --tail 100 || true
+          kubectl -n kube-system logs -l k8s-app=kube-proxy --prefix --tail 100 || true
+          echo "::endgroup::"
+          kubectl -n resonance get all,pvc,endpointslices,events -o wide || true
           kubectl -n resonance describe pods || true
-          for app in api gaanapy redis postgres; do
-            kubectl -n resonance logs -l "app.kubernetes.io/name=$app" --all-containers --tail 200 || true
+          kubectl -n resonance logs deployment/api -c wait-for-postgres --tail 50 || true
+          kubectl -n resonance logs deployment/api -c api --tail 200 || true
+          for app in gaanapy redis postgres; do
+            kubectl -n resonance logs -l "app.kubernetes.io/name=$app" --all-containers --prefix --tail 200 || true
           done
+          # Name lookups and connections from inside the cluster (the running
+          # GaanaPy pod): by Service name, to the DNS server, and to the
+          # PostgreSQL pod IP directly, to tell DNS from Service routing.
+          postgres_ip="$(kubectl -n resonance get pod postgres-0 -o jsonpath='{.status.podIP}' || true)"
+          kubectl -n resonance exec -i deployment/gaanapy -- python - "$postgres_ip" <<'EOF' || true
+          import socket
+          import sys
+
+          resolv = open("/etc/resolv.conf").read()
+          print(resolv)
+          checks = [("postgres", 5432), ("redis", 6379), ("gaanapy", 8000),
+                    ("kubernetes.default.svc.cluster.local", 443)]
+          checks += [(line.split()[1], 53) for line in resolv.splitlines()
+                     if line.startswith("nameserver")]
+          if len(sys.argv) > 1 and sys.argv[1]:
+              checks.append((sys.argv[1], 5432))
+          for host, port in checks:
+              try:
+                  addrs = sorted({a[4][0] for a in socket.getaddrinfo(host, port, proto=socket.IPPROTO_TCP)})
+              except OSError as e:
+                  print(f"{host}: name lookup failed: {e}")
+                  continue
+              for addr in addrs:
+                  try:
+                      socket.create_connection((addr, port), timeout=3).close()
+                      print(f"{host} -> {addr}:{port} connected")
+                  except OSError as e:
+                      print(f"{host} -> {addr}:{port} failed: {e}")
+          EOF
 
   backend:
     name: Backend
