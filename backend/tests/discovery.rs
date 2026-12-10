@@ -671,6 +671,21 @@ async fn a_blocked_provider_still_plays_saves_and_learns_from_catalogue_songs(po
     assert_eq!(history.status, StatusCode::OK, "{}", history.text);
     assert_eq!(history.data()[0]["song"]["title"], "Kesariya", "{}", history.text);
 
+    // Music recommendations start from that play and offer the catalogue's
+    // artists similar to its lead artist instead of falling back to charts.
+    let recommended = later.get("/api/v1/music/recommendations", &user.access).await;
+    assert_eq!(recommended.status, StatusCode::OK, "{}", recommended.text);
+    assert_eq!(recommended.data()["based_on"]["seokey"], "kesariya-hindi", "{}", recommended.text);
+    let similar: Vec<String> = sqlx::query_scalar(
+        "SELECT a.seokey FROM catalog_artist_similar s JOIN catalog_artists a ON a.seokey = s.similar_seokey \
+         WHERE s.artist_seokey = 'arijit-singh' AND a.is_available ORDER BY s.rank, a.seokey",
+    )
+    .fetch_all(later.db())
+    .await
+    .unwrap();
+    assert!(!similar.is_empty(), "the sync stored artists similar to Arijit Singh");
+    assert_eq!(seokeys(&recommended.data()["artists"]), similar, "{}", recommended.text);
+
     // Favourites accept and list catalogue songs.
     let liked = later.post("/api/v1/library/favorites", &user.access, json!({ "song_seokey": "chaleya-hindi" })).await;
     assert!(liked.status.is_success(), "{}", liked.text);

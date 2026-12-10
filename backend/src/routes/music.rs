@@ -185,7 +185,7 @@ pub async fn home(
 #[utoipa::path(
     get, path = "/api/v1/music/recommendations", tag = "music",
     responses(
-        (status = 200, description = "Albums and artists similar to the most recently played song; charts when there is no history", body = ApiResponse<Recommendations>),
+        (status = 200, description = "Albums and artists similar to the most recently played song (artists from the synced catalogue when the provider has none); charts when there is no history", body = ApiResponse<Recommendations>),
         (status = 401, description = "Not signed in", body = ErrorResponse),
     ),
     security(("bearer_auth" = []))
@@ -215,10 +215,17 @@ pub async fn recommendations(
                 None => Ok(Vec::new()),
             }
         };
+        // The provider first; the synced catalogue when it has nothing.
         let artists = async {
-            match &lead_artist {
-                Some(seokey) => state.catalog.similar_artists(seokey, 12).await,
-                None => Ok(Vec::new()),
+            let Some(seokey) = &lead_artist else { return Vec::new() };
+            match state.catalog.similar_artists(seokey, 12).await {
+                Ok(artists) if !artists.is_empty() => artists,
+                result => {
+                    if let Err(error) = result {
+                        tracing::warn!(%error, "similar artists unavailable from the provider");
+                    }
+                    catalog_fallback::similar_artists(&state, seokey, 12).await
+                }
             }
         };
         let (albums, artists) = tokio::join!(albums, artists);
@@ -226,10 +233,7 @@ pub async fn recommendations(
             tracing::warn!(%error, "similar albums unavailable");
             Vec::new()
         });
-        result.artists = artists.unwrap_or_else(|error| {
-            tracing::warn!(%error, "similar artists unavailable");
-            Vec::new()
-        });
+        result.artists = artists;
         result.based_on = Some(song);
     }
     if result.albums.is_empty() && result.artists.is_empty() {
