@@ -15,7 +15,7 @@ use crate::{
         music::Artist,
     },
     repositories::{library, playlists},
-    services::recommendations::Signal,
+    services::{catalog_fallback, recommendations::Signal},
     state::AppState,
     utils::{PageMeta, PageRequest},
 };
@@ -23,7 +23,7 @@ use crate::{
 pub async fn favorites(state: &AppState, user_id: Uuid, page: PageRequest) -> AppResult<(Vec<FavoriteDto>, PageMeta)> {
     let (records, total) = library::list_favorites(&state.db, user_id, page).await?;
     let keys: Vec<String> = records.iter().map(|r| r.song_seokey.clone()).collect();
-    let mut songs = state.catalog.songs(&keys).await;
+    let mut songs = catalog_fallback::songs(state, &keys).await;
     let items = records
         .into_iter()
         .map(|r| FavoriteDto { song: songs.remove(&r.song_seokey), song_seokey: r.song_seokey, added_at: r.created_at })
@@ -32,8 +32,8 @@ pub async fn favorites(state: &AppState, user_id: Uuid, page: PageRequest) -> Ap
 }
 
 pub async fn add_favorite(state: &AppState, user_id: Uuid, seokey: String) -> AppResult<AddFavoriteResponse> {
-    // Only songs that exist in the catalogue can be favourited.
-    state.catalog.song(&seokey).await?;
+    // Only songs the provider or the synced catalogue knows can be favourited.
+    catalog_fallback::song(state, &seokey).await?;
     let created = library::add_favorite(&state.db, user_id, &seokey).await?;
     if created {
         state.signals.send(Signal::Favorite { user_id, seokey: seokey.clone(), added: true });
@@ -68,7 +68,7 @@ pub async fn history(
 ) -> AppResult<(Vec<HistoryEntryDto>, PageMeta)> {
     let (records, total) = library::list_history(&state.db, user_id, page).await?;
     let keys: Vec<String> = records.iter().map(|r| r.song_seokey.clone()).collect();
-    let songs = state.catalog.songs(&keys).await;
+    let songs = catalog_fallback::songs(state, &keys).await;
     let items = records
         .into_iter()
         .map(|r| HistoryEntryDto {
@@ -98,7 +98,7 @@ pub async fn recently_played(
 
     let song_keys: Vec<String> =
         records.iter().filter(|r| r.entity_type == "song").map(|r| r.entity_id.clone()).collect();
-    let songs = state.catalog.songs(&song_keys).await;
+    let songs = catalog_fallback::songs(state, &song_keys).await;
 
     let playlist_ids: Vec<Uuid> = records
         .iter()

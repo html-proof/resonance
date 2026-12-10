@@ -13,7 +13,7 @@ use crate::{
         SearchType, Song, SongDetail,
     },
     repositories::library,
-    services::{recommendations::Signal, users as user_service},
+    services::{catalog_fallback, recommendations::Signal, users as user_service},
     state::AppState,
     utils::{
         ApiPath, ApiResponse, Validate, ValidatedQuery,
@@ -197,7 +197,7 @@ pub async fn recommendations(
     let recent = library::recent_song_keys(&state.db, user.user_id, 3).await?;
     let mut based_on = None;
     for key in &recent {
-        match state.catalog.song(key).await {
+        match catalog_fallback::song(&state, key).await {
             Ok(song) => {
                 based_on = Some(song);
                 break;
@@ -258,7 +258,7 @@ pub async fn song(
     ApiPath(key): ApiPath<String>,
 ) -> AppResult<Json<ApiResponse<SongDetail>>> {
     seokey("seokey", &key)?;
-    let song: Song = state.catalog.song(&key).await?;
+    let song: Song = catalog_fallback::song(&state, &key).await?;
     let playback = state.playback.availability(&state.cache, &song).await;
     Ok(ApiResponse::ok(SongDetail { song, playback }))
 }
