@@ -548,6 +548,75 @@ async fn a_provider_answering_not_found_to_everything_stops_the_run_and_hides_no
 }
 
 #[sqlx::test(migrator = "resonance_api::MIGRATOR")]
+async fn a_blocked_provider_still_gets_new_listeners_onboarded_and_a_home(pool: PgPool) {
+    let (first, _) = synced_app(pool.clone()).await;
+    drop(first);
+
+    // A fresh process (nothing cached) while the provider refuses everything
+    // but the charts, as on a real deployment on 2026-12-10.
+    let later = TestApp::new(pool).await;
+    later.mount_json("/charts", fixture("charts")).await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(fixture("err_404")))
+        .with_priority(10)
+        .mount(&later.gaana)
+        .await;
+    let user = later.register("blocked").await;
+
+    // Onboarding offers, finds and accepts the catalogue's artists.
+    let offered = later.get("/api/v1/onboarding/artists?languages=hindi", &user.access).await;
+    assert_eq!(offered.status, StatusCode::OK, "{}", offered.text);
+    let offered = seokeys(&offered.data()["artists"]);
+    assert!(offered.contains(&"arijit-singh".to_owned()), "{offered:?}");
+    let found = later.get("/api/v1/onboarding/artists?q=arijit", &user.access).await;
+    assert_eq!(found.status, StatusCode::OK, "{}", found.text);
+    assert!(seokeys(&found.data()["artists"]).contains(&"arijit-singh".to_owned()), "{}", found.text);
+    let saved = later
+        .put(
+            "/api/v1/users/me/preferences",
+            &user.access,
+            json!({
+                "languages": ["Hindi"],
+                "genres": ["romantic"],
+                "artist_seokeys": ["arijit-singh"],
+                "complete_onboarding": true
+            }),
+        )
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.text);
+    assert_eq!(saved.data()["favorite_artists"], json!(["arijit-singh"]), "{}", saved.text);
+    let unknown =
+        later.put("/api/v1/users/me/preferences", &user.access, json!({ "artist_seokeys": ["nobody-at-all"] })).await;
+    assert_eq!(unknown.status, StatusCode::BAD_REQUEST, "unknown artists are still refused: {}", unknown.text);
+    later.settle().await;
+
+    // A song played before the provider was blocked.
+    sqlx::query(
+        "INSERT INTO listening_history (user_id, song_seokey, completed) VALUES ($1::uuid, 'chaleya-hindi', TRUE)",
+    )
+    .bind(&user.user_id)
+    .execute(later.db())
+    .await
+    .unwrap();
+
+    let home = later.get("/api/v1/recommendations/home", &user.access).await;
+    assert_eq!(home.status, StatusCode::OK, "{}", home.text);
+    let sections = home.data()["sections"].as_array().unwrap();
+    let section = |id: &str| sections.iter().find(|s| s["id"] == id);
+    let made = section("made-for-you").unwrap_or_else(|| panic!("no Made for You: {}", home.text));
+    let made: Vec<&str> =
+        made["songs"].as_array().unwrap().iter().map(|s| s["song"]["seokey"].as_str().unwrap()).collect();
+    assert!(made.contains(&"kesariya-hindi"), "{made:?}");
+    let catalogue: Vec<String> =
+        sqlx::query_scalar("SELECT seokey FROM catalog_tracks").fetch_all(later.db()).await.unwrap();
+    assert!(made.iter().all(|k| catalogue.contains(&(*k).to_owned())), "only catalogue songs: {made:?}");
+    let favourites = section("favorite-artists").unwrap_or_else(|| panic!("no favourite artists: {}", home.text));
+    assert_eq!(favourites["artists"][0]["seokey"], "arijit-singh");
+    let recent = section("recently-played").unwrap_or_else(|| panic!("no Recently Played: {}", home.text));
+    assert_eq!(recent["songs"][0]["song"]["title"], "Chaleya", "the catalogue's record stands in");
+}
+
+#[sqlx::test(migrator = "resonance_api::MIGRATOR")]
 async fn discovery_requires_sign_in_and_validates_filters(pool: PgPool) {
     let app = TestApp::new(pool).await;
     let token = app.register("listener").await.access;

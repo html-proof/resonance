@@ -2,6 +2,7 @@
 
 pub mod auth;
 pub mod catalog;
+pub mod catalog_fallback;
 pub mod catalog_normalize;
 pub mod catalog_sync;
 pub mod discovery;

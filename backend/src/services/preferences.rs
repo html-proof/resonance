@@ -2,7 +2,8 @@
 //!
 //! Onboarding artists come from the live catalogue (the artists behind
 //! trending songs and new releases in the chosen languages, then artists
-//! similar to those for "discover more"), never from a fixed list. Artists a
+//! similar to those for "discover more"), never from a fixed list. When the
+//! provider has nothing, the synced catalogue stands in for it. Artists a
 //! listener picks are checked against the catalogue and followed.
 
 use std::{collections::HashSet, time::Duration};
@@ -22,7 +23,7 @@ use crate::{
     },
     repositories::{catalog, preferences},
     services::{
-        discovery,
+        catalog_fallback, discovery,
         recommendations::{
             PreferenceChange, Signal,
             taxonomy::{LANGUAGES, canonical_language},
@@ -61,26 +62,28 @@ pub async fn get(state: &AppState, user_id: Uuid) -> AppResult<PreferencesDto> {
     })
 }
 
-/// Checks picked artists against the catalogue. Unknown artists are
-/// rejected; if the catalogue cannot be reached the pick is kept without a
-/// name (it came from a catalogue listing).
+/// Checks picked artists against the provider, then the synced catalogue
+/// (the provider says "not found" while it is blocked). Artists neither
+/// knows are rejected; if the provider cannot be reached the pick is kept
+/// without a name (it came from a catalogue listing).
 async fn verify_artists(state: &AppState, seokeys: &[String]) -> AppResult<Vec<(String, Option<String>)>> {
-    let checked: Vec<(String, AppResult<Artist>)> = stream::iter(seokeys.iter().cloned())
+    let checked: Vec<(String, AppResult<Artist>, Option<Artist>)> = stream::iter(seokeys.iter().cloned())
         .map(|seokey| async move {
             let result = state.catalog.artist(&seokey, 1, 1).await;
-            (seokey, result)
+            let stored = if result.is_err() { catalog_fallback::artist(state, &seokey, 0).await } else { None };
+            (seokey, result, stored)
         })
         .buffered(state.config.gaana.hydrate_concurrency)
         .collect()
         .await;
     let mut verified = Vec::with_capacity(checked.len());
-    for (seokey, result) in checked {
-        match result {
-            Ok(artist) => verified.push((seokey, Some(artist.name))),
-            Err(AppError::NotFound(_)) => {
+    for (seokey, result, stored) in checked {
+        match (result, stored) {
+            (Ok(artist), _) | (Err(_), Some(artist)) => verified.push((seokey, Some(artist.name))),
+            (Err(AppError::NotFound(_)), None) => {
                 return Err(AppError::field("artist_seokeys", format!("'{seokey}' was not found in the catalogue")));
             }
-            Err(error) => {
+            (Err(error), None) => {
                 tracing::warn!(artist = seokey, %error, "could not verify onboarding artist; keeping it");
                 verified.push((seokey, None));
             }
@@ -266,6 +269,15 @@ async fn base_artists(state: &AppState, languages: &[String]) -> Vec<OnboardingA
             Ok(releases) => songs.extend(releases.tracks),
             Err(error) => tracing::warn!(language = %language, %error, "onboarding: new releases unavailable"),
         }
+        if songs.is_empty() {
+            // The provider has nothing (or is blocked): use the synced catalogue.
+            let (trending, (newest, _)) = tokio::join!(
+                catalog_fallback::trending(state, &language, 50),
+                catalog_fallback::new_releases(state, &language, 50),
+            );
+            songs = trending;
+            songs.extend(newest);
+        }
         song_artists(&songs, &language)
     }))
     .await;
@@ -288,22 +300,23 @@ async fn discovered_artists(
     let seeds: Vec<OnboardingArtist> = base.iter().take(DISCOVERY_SEEDS).cloned().collect();
     let lists = stream::iter(seeds)
         .map(|seed: OnboardingArtist| async move {
-            match state.catalog.similar_artists(&seed.seokey, 10).await {
-                Ok(similar) => similar
-                    .into_iter()
-                    .filter(|a| !a.name.trim().is_empty())
-                    .map(|a| OnboardingArtist {
-                        image: image_of(&a),
-                        seokey: a.seokey,
-                        name: a.name,
-                        language: seed.language.clone(),
-                    })
-                    .collect(),
-                Err(error) => {
-                    tracing::debug!(artist = seed.seokey, %error, "onboarding: similar artists unavailable");
-                    Vec::new()
-                }
+            let mut similar = state.catalog.similar_artists(&seed.seokey, 10).await.unwrap_or_else(|error| {
+                tracing::debug!(artist = seed.seokey, %error, "onboarding: similar artists unavailable");
+                Vec::new()
+            });
+            if similar.is_empty() {
+                similar = catalog_fallback::similar_artists(state, &seed.seokey, 10).await;
             }
+            similar
+                .into_iter()
+                .filter(|a| !a.name.trim().is_empty())
+                .map(|a| OnboardingArtist {
+                    image: image_of(&a),
+                    seokey: a.seokey,
+                    name: a.name,
+                    language: seed.language.clone(),
+                })
+                .collect::<Vec<_>>()
         })
         .buffered(4)
         .collect::<Vec<Vec<OnboardingArtist>>>()
@@ -345,9 +358,17 @@ pub async fn onboarding_artists(
     let limit = query.limit.unwrap_or(30) as usize;
 
     if let Some(q) = &query.q {
-        let results = state.catalog.search(q, SearchType::Artists, limit as u32).await?;
-        let artists = results
-            .artists
+        let found = match state.catalog.search(q, SearchType::Artists, limit as u32).await {
+            Ok(results) if !results.artists.is_empty() => results.artists,
+            provider => {
+                let stored = catalog_fallback::search_artists(state, q, limit as u32).await;
+                match provider {
+                    Err(error) if stored.is_empty() => return Err(error),
+                    _ => stored,
+                }
+            }
+        };
+        let artists = found
             .into_iter()
             .filter(|a| !a.name.trim().is_empty())
             .map(|a| OnboardingArtist { image: image_of(&a), seokey: a.seokey, name: a.name, language: None })
