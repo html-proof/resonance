@@ -37,6 +37,32 @@ The databases sit on an `internal` network with no outbound access. GaanaPy
 (for the provider), the API (for Google's token-signing keys, below) and nginx
 (for its published port) also join `egress`.
 
+### Behind a proxy
+
+nginx passes the connecting address to the API as the client, and the API's
+rate limits (`RATE_LIMIT_*`) count per client address. Behind a TLS
+terminator, load balancer or tunnel, every request comes from that proxy, so
+all clients would share one limit. Set `TRUSTED_PROXIES` to the addresses
+the proxy connects from (IPs or CIDR ranges, comma separated). nginx then
+takes the client from the right-most `X-Forwarded-For` entry that is not a
+trusted proxy, and passes that on.
+
+- The proxy must append the client's address to `X-Forwarded-For`, or replace
+  the header. Any address listed can claim to be any client, so list only
+  your proxies.
+- A proxy on another machine connects from its own address.
+- A proxy on the same host (connecting to `127.0.0.1:8080`) reaches nginx
+  through the gateway of the Compose project's `egress` network, not
+  `127.0.0.1`:
+  `docker network inspect resonance_egress --format '{{(index .IPAM.Config 0).Gateway}}'`
+  (the prefix is the Compose project name). The gateway can change when
+  `docker compose down` recreates the network; `172.16.0.0/12` covers the
+  ranges Docker assigns first, if nothing else on the host's network uses
+  them.
+
+To check it, look at nginx's access log (`docker compose logs nginx`): its
+first field is the address the API sees.
+
 ### Google sign-in
 
 Sign-in is Google-only, through Firebase Authentication. Clients send the
