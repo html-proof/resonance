@@ -1,7 +1,7 @@
 mod common;
 
 use axum::http::StatusCode;
-use common::{PASSWORD, TestApp, fixture, session_from};
+use common::{TestApp, fixture};
 use serde_json::json;
 use sqlx::PgPool;
 
@@ -76,7 +76,7 @@ async fn profile_and_settings(pool: PgPool) {
 
     let me = app.get("/api/v1/users/me", &user.access).await;
     assert_eq!(me.status, StatusCode::OK);
-    assert_eq!(me.data()["display_name"], "profiled", "the display name defaults to the username");
+    assert_eq!(me.data()["display_name"], "profiled listener", "the display name defaults to the Google profile name");
 
     let updated = app
         .patch(
@@ -143,7 +143,7 @@ async fn profile_and_settings(pool: PgPool) {
 async fn devices_can_be_listed_and_signed_out(pool: PgPool) {
     let app = TestApp::new(pool).await;
     let phone = app.register("multi").await;
-    let tablet = session_from(&app.login("multi", PASSWORD).await);
+    let tablet = app.sign_in("multi").await;
 
     let devices = app.get("/api/v1/users/me/devices", &phone.access).await;
     assert_eq!(devices.status, StatusCode::OK, "{}", devices.text);

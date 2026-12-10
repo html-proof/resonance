@@ -1,13 +1,20 @@
+use std::time::Duration;
+
 use uuid::Uuid;
 
 use crate::{
     auth::AuthUser,
     cache::keys::{self, ttl},
     error::{AppError, AppResult},
-    models::user::{DeviceDto, UpdateProfileRequest, UserDto, UserSettings},
+    middleware::rate_limit::{self, Rule},
+    models::{
+        auth::DeleteAccountRequest,
+        user::{DeviceDto, UpdateProfileRequest, UserDto, UserSettings},
+    },
     repositories::{devices, refresh_tokens, settings, users},
-    services::auth::invalidate_sessions,
+    services::{auth::invalidate_sessions, recommendations},
     state::AppState,
+    utils::unix_now,
 };
 
 pub async fn me(state: &AppState, user_id: Uuid) -> AppResult<UserDto> {
@@ -59,5 +66,41 @@ pub async fn delete_device(state: &AppState, user: AuthUser, device_id: Uuid) ->
         return Err(AppError::not_found("Device"));
     }
     invalidate_sessions(state, &families).await;
+    Ok(())
+}
+
+/// Deletes the account and everything stored for it (playlists, favourites,
+/// follows, history, preferences, taste, recommendations, sessions, devices:
+/// all cascade from `users`).
+///
+/// Requires a Firebase ID token for the same Google account, issued by a
+/// sign-in within `ACCOUNT_DELETION_MAX_AUTH_AGE_SECS`, so a leaked access
+/// token alone cannot delete an account. The client deletes the Firebase
+/// user afterwards.
+pub async fn delete_account(state: &AppState, user: AuthUser, req: DeleteAccountRequest) -> AppResult<()> {
+    let rule = Rule::new("delete-account", 5, Duration::from_secs(3600));
+    rate_limit::check(state, rule, &user.user_id.to_string()).await?;
+
+    let identity = state.firebase.verify(&req.id_token).await?;
+    let record = users::find_by_id(&state.db, user.user_id)
+        .await?
+        .ok_or_else(|| AppError::Unauthorized("Account no longer exists".into()))?;
+    if record.firebase_uid.as_deref() != Some(identity.uid.as_str()) {
+        tracing::warn!(user = %user.user_id, "account deletion with another Google account's token");
+        return Err(AppError::Forbidden("Sign in with the Google account that owns this profile".into()));
+    }
+    let auth_age = unix_now() - identity.auth_time;
+    if auth_age > state.config.firebase.recent_sign_in.as_secs() as i64 {
+        return Err(AppError::Forbidden("Please sign in with Google again to confirm deleting your account".into()));
+    }
+
+    let families = refresh_tokens::families_for_user(&state.db, user.user_id).await?;
+    if !users::delete(&state.db, user.user_id).await? {
+        return Err(AppError::Unauthorized("Account no longer exists".into()));
+    }
+    invalidate_sessions(state, &families).await;
+    state.cache.delete(&keys::user_settings(user.user_id)).await;
+    recommendations::forget(state, user.user_id).await;
+    tracing::info!(user = %user.user_id, sessions = families.len(), "account deleted");
     Ok(())
 }

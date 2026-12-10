@@ -2,9 +2,9 @@ use axum::{
     Json, Router,
     body::Bytes,
     extract::State,
-    http::{HeaderMap, StatusCode, header::USER_AGENT},
+    http::{HeaderMap, header::USER_AGENT},
     response::{IntoResponse, Response},
-    routing::{get, post, put},
+    routing::{get, post},
 };
 use axum_extra::extract::cookie::CookieJar;
 
@@ -17,25 +17,25 @@ use crate::{
     error::{AppError, AppResult, ErrorResponse},
     middleware::ClientIp,
     models::{
-        auth::{AuthResponse, ChangePasswordRequest, LoginRequest, RefreshRequest, RegisterRequest, TokenResponse},
+        auth::{AuthResponse, GoogleSignInRequest, RefreshRequest, TokenResponse},
         user::{Platform, UserDto},
     },
     services::{
-        auth::{self as auth_service, ClientInfo, IssuedSession},
+        auth::{self as auth_service, ClientInfo, SignIn},
         users as user_service,
     },
     state::AppState,
     utils::{ApiResponse, MessageResponse, ValidatedJson},
 };
 
+/// Google (through Firebase) is the only sign-in method: there is no password
+/// registration, password login or password change.
 pub fn router() -> Router<AppState> {
     Router::new()
-        .route("/register", post(register))
-        .route("/login", post(login))
+        .route("/google", post(google))
         .route("/refresh", post(refresh))
         .route("/logout", post(logout))
         .route("/me", get(me))
-        .route("/password", put(change_password))
 }
 
 fn client_info(ip: String, headers: &HeaderMap) -> ClientInfo {
@@ -44,13 +44,8 @@ fn client_info(ip: String, headers: &HeaderMap) -> ClientInfo {
 
 /// Browsers receive the refresh token as an HttpOnly cookie (plus a CSRF
 /// token); other clients receive it in the body.
-fn deliver(
-    state: &AppState,
-    jar: CookieJar,
-    platform: Platform,
-    user: UserDto,
-    session: IssuedSession,
-) -> (CookieJar, AuthResponse) {
+fn deliver(state: &AppState, jar: CookieJar, platform: Platform, sign_in: SignIn) -> (CookieJar, AuthResponse) {
+    let SignIn { user, session, is_new_user } = sign_in;
     let (jar, refresh_token, csrf_token) = if platform == Platform::Web {
         let csrf = generate_token();
         (set_session_cookies(jar, session.refresh_token, csrf.clone(), &state.config.auth), None, Some(csrf))
@@ -59,6 +54,7 @@ fn deliver(
     };
     let response = AuthResponse {
         user,
+        is_new_user,
         access_token: session.access.token,
         token_type: "Bearer".into(),
         expires_in: session.access.expires_in,
@@ -71,50 +67,27 @@ fn deliver(
 }
 
 #[utoipa::path(
-    post, path = "/api/v1/auth/register", tag = "auth",
-    request_body = RegisterRequest,
+    post, path = "/api/v1/auth/google", tag = "auth",
+    request_body = GoogleSignInRequest,
     responses(
-        (status = 201, description = "Account created and signed in", body = ApiResponse<AuthResponse>),
-        (status = 400, description = "Invalid input", body = ErrorResponse),
-        (status = 409, description = "Email or username already in use", body = ErrorResponse),
-        (status = 429, description = "Too many registrations from this address", body = ErrorResponse),
-    )
-)]
-pub async fn register(
-    State(state): State<AppState>,
-    ClientIp(ip): ClientIp,
-    headers: HeaderMap,
-    jar: CookieJar,
-    ValidatedJson(req): ValidatedJson<RegisterRequest>,
-) -> AppResult<(StatusCode, CookieJar, Json<ApiResponse<AuthResponse>>)> {
-    let platform = req.platform;
-    let (user, session) = auth_service::register(&state, req, &client_info(ip, &headers)).await?;
-    let (jar, body) = deliver(&state, jar, platform, user, session);
-    let (status, json) = ApiResponse::created(body);
-    Ok((status, jar, json))
-}
-
-#[utoipa::path(
-    post, path = "/api/v1/auth/login", tag = "auth",
-    request_body = LoginRequest,
-    responses(
-        (status = 200, description = "Signed in", body = ApiResponse<AuthResponse>),
-        (status = 400, description = "Invalid input", body = ErrorResponse),
-        (status = 401, description = "Invalid email or password", body = ErrorResponse),
+        (status = 200, description = "Signed in. `is_new_user` is true when this call created the account; `user.onboarding_completed` says whether to show onboarding.", body = ApiResponse<AuthResponse>),
+        (status = 400, description = "Missing or malformed ID token", body = ErrorResponse),
+        (status = 401, description = "ID token invalid, expired, for another project or not from Google sign-in", body = ErrorResponse),
         (status = 403, description = "Account disabled", body = ErrorResponse),
-        (status = 429, description = "Too many attempts", body = ErrorResponse),
+        (status = 429, description = "Too many sign-ins from this address", body = ErrorResponse),
+        (status = 503, description = "Google sign-in not configured, or Google's keys unreachable", body = ErrorResponse),
     )
 )]
-pub async fn login(
+pub async fn google(
     State(state): State<AppState>,
     ClientIp(ip): ClientIp,
     headers: HeaderMap,
     jar: CookieJar,
-    ValidatedJson(req): ValidatedJson<LoginRequest>,
+    ValidatedJson(req): ValidatedJson<GoogleSignInRequest>,
 ) -> AppResult<(CookieJar, Json<ApiResponse<AuthResponse>>)> {
     let platform = req.platform;
-    let (user, session) = auth_service::login(&state, req, &client_info(ip, &headers)).await?;
-    let (jar, body) = deliver(&state, jar, platform, user, session);
+    let sign_in = auth_service::google_sign_in(&state, req, &client_info(ip, &headers)).await?;
+    let (jar, body) = deliver(&state, jar, platform, sign_in);
     Ok((jar, ApiResponse::ok(body)))
 }
 
@@ -242,24 +215,4 @@ pub async fn logout(
 )]
 pub async fn me(State(state): State<AppState>, user: AuthUser) -> AppResult<Json<ApiResponse<UserDto>>> {
     Ok(ApiResponse::ok(user_service::me(&state, user.user_id).await?))
-}
-
-#[utoipa::path(
-    put, path = "/api/v1/auth/password", tag = "auth",
-    request_body = ChangePasswordRequest,
-    responses(
-        (status = 200, description = "Password changed; other sessions were signed out", body = ApiResponse<MessageResponse>),
-        (status = 400, description = "Current password incorrect or new password invalid", body = ErrorResponse),
-        (status = 401, description = "Not signed in", body = ErrorResponse),
-        (status = 429, description = "Too many attempts", body = ErrorResponse),
-    ),
-    security(("bearer_auth" = []))
-)]
-pub async fn change_password(
-    State(state): State<AppState>,
-    user: AuthUser,
-    ValidatedJson(req): ValidatedJson<ChangePasswordRequest>,
-) -> AppResult<Json<ApiResponse<MessageResponse>>> {
-    auth_service::change_password(&state, user, req).await?;
-    Ok(ApiResponse::ok(MessageResponse::new("Password changed. Other sessions have been signed out.")))
 }

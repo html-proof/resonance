@@ -5,7 +5,12 @@ use resonance_api::{
     AppState, Config, MIGRATOR, build_router,
     cache::Cache,
     config::LogFormat,
-    services::{auth::spawn_token_cleanup, gaana::spawn_health_monitor},
+    services::{
+        auth::spawn_token_cleanup,
+        catalog_sync::{CatalogSyncConfig, SyncOutcome, run_once, spawn_catalog_sync},
+        gaana::spawn_health_monitor,
+        recommendations::collaborative,
+    },
 };
 use sqlx::postgres::PgPoolOptions;
 use tokio::net::TcpListener;
@@ -15,9 +20,17 @@ use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitEx
 async fn main() -> anyhow::Result<()> {
     // `resonance-api healthcheck` probes the local liveness endpoint, so the
     // container image does not need curl. Exit code 0 = healthy.
-    if std::env::args().nth(1).as_deref() == Some("healthcheck") {
+    let command = std::env::args().nth(1);
+    if command.as_deref() == Some("healthcheck") {
         return healthcheck().await;
     }
+    // `resonance-api catalog-sync` runs one catalogue sync and exits, e.g. to
+    // fill the catalogue right after a deploy or from an external scheduler.
+    let sync_once = match command.as_deref() {
+        None => false,
+        Some("catalog-sync") => true,
+        Some(other) => anyhow::bail!("unknown command '{other}' (expected healthcheck or catalog-sync)"),
+    };
 
     // A missing .env file is normal in containers; any other problem is reported.
     if let Err(error) = dotenvy::dotenv()
@@ -47,11 +60,34 @@ async fn main() -> anyhow::Result<()> {
     let addr: SocketAddr =
         format!("{}:{}", config.host, config.port).parse().context("HOST/PORT do not form a valid socket address")?;
     let health_interval = config.gaana.health_check_interval;
+    let sync_config =
+        CatalogSyncConfig::from_env(&config.default_language).context("invalid catalogue sync configuration")?;
 
     let state = AppState::new(config, db, cache)?;
     tracing::info!(playback = state.playback.name(), "playback provider configured");
+    if sync_once {
+        return match run_once(&state, &sync_config).await? {
+            SyncOutcome::Skipped => {
+                tracing::warn!("another catalogue sync holds the lock; nothing to do");
+                Ok(())
+            }
+            SyncOutcome::Completed { run_id, status, stats, errors } => {
+                tracing::info!(run_id, status, ?stats, errors = errors.len(), "catalogue sync done");
+                anyhow::ensure!(status != "failed", "catalogue sync run {run_id} failed: {}", errors.join("; "));
+                Ok(())
+            }
+        };
+    }
+    if state.firebase.is_configured() {
+        tracing::info!("Google sign-in (Firebase) enabled");
+    } else {
+        tracing::warn!("FIREBASE_PROJECT_ID is not set: Google sign-in is disabled");
+    }
     let monitor = spawn_health_monitor(state.gaana.clone(), health_interval);
     let cleanup = spawn_token_cleanup(state.clone());
+    let maintenance = collaborative::spawn(state.clone());
+    let catalog_sync = sync_config.enabled.then(|| spawn_catalog_sync(state.clone(), sync_config));
+    let signals = state.signals.clone();
 
     let app = build_router(state);
     let listener = TcpListener::bind(addr).await.with_context(|| format!("failed to bind {addr}"))?;
@@ -64,6 +100,14 @@ async fn main() -> anyhow::Result<()> {
 
     monitor.abort();
     cleanup.abort();
+    maintenance.abort();
+    if let Some(catalog_sync) = catalog_sync {
+        catalog_sync.abort();
+    }
+    // Apply listening signals that are still queued.
+    if tokio::time::timeout(std::time::Duration::from_secs(5), signals.flush()).await.is_err() {
+        tracing::warn!("timed out applying queued listening signals");
+    }
     tracing::info!("shut down cleanly");
     Ok(())
 }

@@ -86,11 +86,42 @@ pub struct PlaybackConfig {
     pub qualities: Vec<Quality>,
 }
 
+/// Firebase Authentication (Google sign-in). ID tokens are verified locally
+/// against Google's public keys; no service account is needed.
+#[derive(Clone, Debug)]
+pub struct FirebaseConfig {
+    /// Firebase project id: the expected `aud`, and `iss` suffix, of ID tokens.
+    /// `None` disables sign-in (allowed outside production only).
+    pub project_id: Option<String>,
+    /// JWKS of the `securetoken@system.gserviceaccount.com` signing keys.
+    pub jwks_url: Url,
+    /// Account deletion requires an ID token whose `auth_time` is this recent.
+    pub recent_sign_in: Duration,
+}
+
+pub const DEFAULT_FIREBASE_JWKS_URL: &str =
+    "https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com";
+
+#[derive(Clone, Copy, Debug)]
+pub struct RecommendationConfig {
+    /// How long a generated personalised home is reused (per taste version).
+    pub home_ttl: Duration,
+    /// Distinct listeners a song pair needs before collaborative filtering
+    /// uses it (k-anonymity of the aggregate).
+    pub cf_min_listeners: u32,
+    /// How often the collaborative-filtering neighbours are recomputed.
+    pub cf_interval: Duration,
+    /// Listening history older than this is deleted (0 keeps it forever).
+    pub history_retention_days: u32,
+    /// Parallel signal workers (taste updates run off the request path).
+    pub signal_workers: usize,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct RateLimitConfig {
     pub api_requests_per_minute: u32,
-    pub login_attempts_per_15_minutes: u32,
-    pub registrations_per_hour: u32,
+    /// Google sign-ins per IP address per 15 minutes.
+    pub sign_ins_per_15_minutes: u32,
     pub refreshes_per_minute: u32,
 }
 
@@ -106,6 +137,8 @@ pub struct Config {
     pub cache_prefix: String,
     pub gaana: GaanaConfig,
     pub auth: AuthConfig,
+    pub firebase: FirebaseConfig,
+    pub recommendations: RecommendationConfig,
     pub cors_allowed_origins: Vec<String>,
     pub trust_proxy_headers: bool,
     pub enable_swagger: bool,
@@ -129,6 +162,7 @@ impl fmt::Debug for Config {
             .field("trust_proxy_headers", &self.trust_proxy_headers)
             .field("enable_swagger", &self.enable_swagger)
             .field("playback_mode", &self.playback.mode)
+            .field("firebase_project_id", &self.firebase.project_id)
             .field("jwt_secret", &"<redacted>")
             .finish()
     }
@@ -210,6 +244,15 @@ impl Config {
 
         let playback = Self::playback_from_env()?;
 
+        let firebase_project_id = var("FIREBASE_PROJECT_ID");
+        if let Some(project) = &firebase_project_id
+            && !project.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        {
+            bail!("FIREBASE_PROJECT_ID must be a Firebase project id (lowercase letters, digits and '-')");
+        }
+        let jwks_raw = var("FIREBASE_JWKS_URL").unwrap_or_else(|| DEFAULT_FIREBASE_JWKS_URL.into());
+        let jwks_url = Url::parse(&jwks_raw).context("FIREBASE_JWKS_URL must be an absolute URL")?;
+
         let log_format = match var("LOG_FORMAT").as_deref() {
             Some("json") => LogFormat::Json,
             Some("pretty") | None => {
@@ -252,6 +295,18 @@ impl Config {
                 cookie_secure: parse_bool("COOKIE_SECURE", !is_dev)?,
                 cookie_domain: var("COOKIE_DOMAIN"),
             },
+            firebase: FirebaseConfig {
+                project_id: firebase_project_id,
+                jwks_url,
+                recent_sign_in: Duration::from_secs(parse_var("ACCOUNT_DELETION_MAX_AUTH_AGE_SECS", 600u64)?),
+            },
+            recommendations: RecommendationConfig {
+                home_ttl: Duration::from_secs(parse_var("RECS_HOME_TTL_SECS", 1800u64)?),
+                cf_min_listeners: parse_var("RECS_CF_MIN_LISTENERS", 3u32)?,
+                cf_interval: Duration::from_secs(parse_var("RECS_CF_INTERVAL_SECS", 3600u64)?),
+                history_retention_days: parse_var("LISTENING_HISTORY_RETENTION_DAYS", 730u32)?,
+                signal_workers: parse_var("RECS_SIGNAL_WORKERS", 4usize)?.clamp(1, 32),
+            },
             cors_allowed_origins,
             trust_proxy_headers: parse_bool("TRUST_PROXY_HEADERS", false)?,
             enable_swagger: parse_bool("ENABLE_SWAGGER", is_dev)?,
@@ -260,8 +315,7 @@ impl Config {
             playback,
             rate_limit: RateLimitConfig {
                 api_requests_per_minute: parse_var("RATE_LIMIT_API_PER_MINUTE", 600u32)?,
-                login_attempts_per_15_minutes: parse_var("RATE_LIMIT_LOGIN_PER_15_MIN", 10u32)?,
-                registrations_per_hour: parse_var("RATE_LIMIT_REGISTER_PER_HOUR", 5u32)?,
+                sign_ins_per_15_minutes: parse_var("RATE_LIMIT_SIGN_IN_PER_15_MIN", 30u32)?,
                 refreshes_per_minute: parse_var("RATE_LIMIT_REFRESH_PER_MINUTE", 30u32)?,
             },
             request_timeout: Duration::from_secs(parse_var("REQUEST_TIMEOUT_SECS", 30u64)?),
@@ -319,6 +373,25 @@ impl Config {
         if self.environment == Environment::Production && !self.auth.cookie_secure {
             bail!("COOKIE_SECURE must be true in production");
         }
+        if self.environment == Environment::Production && self.firebase.project_id.is_none() {
+            bail!("FIREBASE_PROJECT_ID is required in production (Google sign-in is the only way to sign in)");
+        }
+        if self.environment == Environment::Production && self.firebase.jwks_url.scheme() != "https" {
+            bail!("FIREBASE_JWKS_URL must use https in production");
+        }
+        let auth_age = self.firebase.recent_sign_in.as_secs();
+        if !(60..=3600).contains(&auth_age) {
+            bail!("ACCOUNT_DELETION_MAX_AUTH_AGE_SECS must be between 60 and 3600");
+        }
+        if self.recommendations.cf_min_listeners < 2 {
+            bail!("RECS_CF_MIN_LISTENERS must be at least 2 (one listener's history is not anonymous)");
+        }
+        if self.recommendations.home_ttl < Duration::from_secs(60) {
+            bail!("RECS_HOME_TTL_SECS must be at least 60");
+        }
+        if self.recommendations.cf_interval < Duration::from_secs(60) {
+            bail!("RECS_CF_INTERVAL_SECS must be at least 60");
+        }
         if self.cors_allowed_origins.iter().any(|o| o == "*") {
             bail!("CORS_ALLOWED_ORIGINS must list explicit origins; '*' is not allowed with credentials");
         }
@@ -344,7 +417,9 @@ impl Config {
         Ok(())
     }
 
-    /// Configuration used by the integration test-suite.
+    /// Configuration used by the integration test-suite. Firebase ID tokens are
+    /// checked against `{gaana_base_url}/firebase-jwks` for project
+    /// `resonance-test`.
     pub fn for_tests(database_url: String, gaana_base_url: &str) -> Self {
         Self {
             environment: Environment::Test,
@@ -372,6 +447,19 @@ impl Config {
                 cookie_secure: false,
                 cookie_domain: None,
             },
+            firebase: FirebaseConfig {
+                project_id: Some("resonance-test".into()),
+                jwks_url: Url::parse(&format!("{}/firebase-jwks", gaana_base_url.trim_end_matches('/')))
+                    .expect("valid test JWKS URL"),
+                recent_sign_in: Duration::from_secs(600),
+            },
+            recommendations: RecommendationConfig {
+                home_ttl: Duration::from_secs(1800),
+                cf_min_listeners: 2,
+                cf_interval: Duration::from_secs(3600),
+                history_retention_days: 730,
+                signal_workers: 2,
+            },
             cors_allowed_origins: vec!["http://localhost:3000".into()],
             trust_proxy_headers: false,
             enable_swagger: false,
@@ -389,8 +477,7 @@ impl Config {
             },
             rate_limit: RateLimitConfig {
                 api_requests_per_minute: 10_000,
-                login_attempts_per_15_minutes: 10,
-                registrations_per_hour: 1_000,
+                sign_ins_per_15_minutes: 1_000,
                 refreshes_per_minute: 1_000,
             },
             request_timeout: Duration::from_secs(30),

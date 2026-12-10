@@ -1,0 +1,12 @@
+{
+  "keys": [
+    {
+      "kty": "RSA",
+      "alg": "RS256",
+      "use": "sig",
+      "kid": "resonance-test-key-1",
+      "n": "oeitE7mMfnVnqY1UUrHAwGi_04wfSapiXVBFjRRrJ9piyJhYtdZwwwlM6G_bSq2alOD_0j7q-4XwnpdgvqvBpI9VVRlKgTRHitpLsPavZgf4ZqgTGutJ_ZjxjYLVq_Pfv_ipTebX5ILdvLf6xciVc_dme1HEuAr9S5t4L3AbLQuQy75G3wlQa66w9-0KNM1aQaYqcnFMOMCQibQ7po7jr2vU-SP27dxyK69m1-zTyKzSQHp9Qr4gsicHujOAKrcsMtvjmOK0toYgCjZ1QqpUzaOvRo52pLnKiYEai81EKcwodYWHqKEZZHFxR93elZg7Dbi7HIo69fzKjXDZdS7gUw",
+      "e": "AQAB"
+    }
+  ]
+}

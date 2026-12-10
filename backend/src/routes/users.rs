@@ -9,16 +9,21 @@ use uuid::Uuid;
 use crate::{
     auth::AuthUser,
     error::{AppResult, ErrorResponse},
-    models::user::{DeviceDto, UpdateProfileRequest, UserDto, UserSettings},
-    services::users as user_service,
+    models::{
+        auth::DeleteAccountRequest,
+        personalization::{PreferencesDto, UpdatePreferencesRequest},
+        user::{DeviceDto, UpdateProfileRequest, UserDto, UserSettings},
+    },
+    services::{preferences as preference_service, users as user_service},
     state::AppState,
     utils::{ApiPath, ApiResponse, ValidatedJson},
 };
 
 pub fn router() -> Router<AppState> {
     Router::new()
-        .route("/me", get(get_me).patch(update_me))
+        .route("/me", get(get_me).patch(update_me).delete(delete_me))
         .route("/me/settings", get(get_settings).put(put_settings))
+        .route("/me/preferences", get(get_preferences).put(put_preferences))
         .route("/me/devices", get(list_devices))
         .route("/me/devices/{id}", delete(delete_device))
 }
@@ -107,4 +112,53 @@ pub async fn delete_device(
 ) -> AppResult<StatusCode> {
     user_service::delete_device(&state, user, id).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[utoipa::path(
+    delete, path = "/api/v1/users/me", tag = "users",
+    request_body = DeleteAccountRequest,
+    responses(
+        (status = 204, description = "Account and all of its data deleted"),
+        (status = 401, description = "Not signed in, or the Google token is invalid", body = ErrorResponse),
+        (status = 403, description = "Token belongs to another Google account, or the sign-in is not recent", body = ErrorResponse),
+        (status = 429, description = "Too many attempts", body = ErrorResponse),
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn delete_me(
+    State(state): State<AppState>,
+    user: AuthUser,
+    ValidatedJson(req): ValidatedJson<DeleteAccountRequest>,
+) -> AppResult<StatusCode> {
+    user_service::delete_account(&state, user, req).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[utoipa::path(
+    get, path = "/api/v1/users/me/preferences", tag = "users",
+    responses((status = 200, description = "Languages, genres and favourite artists", body = ApiResponse<PreferencesDto>)),
+    security(("bearer_auth" = []))
+)]
+pub async fn get_preferences(
+    State(state): State<AppState>,
+    user: AuthUser,
+) -> AppResult<Json<ApiResponse<PreferencesDto>>> {
+    Ok(ApiResponse::ok(preference_service::get(&state, user.user_id).await?))
+}
+
+#[utoipa::path(
+    put, path = "/api/v1/users/me/preferences", tag = "users",
+    request_body = UpdatePreferencesRequest,
+    responses(
+        (status = 200, description = "Preferences saved", body = ApiResponse<PreferencesDto>),
+        (status = 400, description = "Unknown language, genre or artist", body = ErrorResponse),
+    ),
+    security(("bearer_auth" = []))
+)]
+pub async fn put_preferences(
+    State(state): State<AppState>,
+    user: AuthUser,
+    ValidatedJson(req): ValidatedJson<UpdatePreferencesRequest>,
+) -> AppResult<Json<ApiResponse<PreferencesDto>>> {
+    Ok(ApiResponse::ok(preference_service::update(&state, user.user_id, req).await?))
 }

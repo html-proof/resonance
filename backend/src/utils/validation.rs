@@ -137,24 +137,6 @@ pub fn validate_username(raw: &str) -> Result<String, &'static str> {
     Ok(username.to_owned())
 }
 
-/// Passwords: 8-128 characters with at least one letter and one digit.
-pub fn validate_password(password: &str) -> Result<(), &'static str> {
-    let len = password.chars().count();
-    if len < 8 {
-        return Err("must be at least 8 characters");
-    }
-    if len > 128 {
-        return Err("must be at most 128 characters");
-    }
-    if !password.chars().any(|c| c.is_alphabetic()) || !password.chars().any(|c| c.is_ascii_digit()) {
-        return Err("must contain at least one letter and one digit");
-    }
-    if password.trim().len() != password.len() {
-        return Err("must not start or end with whitespace");
-    }
-    Ok(())
-}
-
 /// Provider seokey: `^[a-z0-9-]{1,200}$` containing at least one letter.
 pub fn validate_seokey(raw: &str) -> Result<(), &'static str> {
     if raw.is_empty() || raw.len() > MAX_SEOKEY_LEN {
@@ -260,16 +242,6 @@ mod tests {
         assert!(validate_username("has space").is_err());
         assert!(validate_username(".dot").is_err());
         assert!(validate_username(&"x".repeat(33)).is_err());
-    }
-
-    #[test]
-    fn passwords() {
-        assert!(validate_password("correct horse 1").is_ok());
-        assert!(validate_password("short1").is_err());
-        assert!(validate_password("nodigitshere").is_err());
-        assert!(validate_password("12345678").is_err());
-        assert!(validate_password(" leading1space").is_err());
-        assert!(validate_password(&"a1".repeat(65)).is_err());
     }
 
     #[test]

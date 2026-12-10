@@ -3,17 +3,22 @@
 # (nginx, a port-forward, or the public URL):
 #   1. /api/v1/health answers with the database and cache up. The catalogue
 #      provider may be degraded: the check never depends on Gaana.
-#   2. A throwaway account can register, and /auth/me returns it.
+#   2. Sign-in is Google-only and enforced: /auth/google is configured and
+#      rejects a forged token, password registration is gone, and private
+#      endpoints refuse anonymous callers. The onboarding catalogue is public.
 #
-# Usage: deploy/smoke-test.sh BASE_URL [--skip-register]
-# Needs curl and python3. Credentials are generated per run, sent on stdin or
-# from a 0600 file, and never printed.
+# A real sign-in needs a Google account, so no account is created here; the
+# Flutter contract test (flutter_app/test/live) covers that with a real token.
+#
+# Usage: deploy/smoke-test.sh BASE_URL [--health-only]
+# (--skip-register is accepted as an alias of --health-only.)
+# Needs curl, python3 and openssl.
 set -euo pipefail
 
-base="${1:?usage: smoke-test.sh BASE_URL [--skip-register]}"
+base="${1:?usage: smoke-test.sh BASE_URL [--health-only]}"
 base="${base%/}"
-register=true
-[[ "${2:-}" == "--skip-register" ]] && register=false
+auth_checks=true
+[[ "${2:-}" == "--health-only" || "${2:-}" == "--skip-register" ]] && auth_checks=false
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
@@ -46,39 +51,50 @@ assert r["database"]["status"] == "up", "database is not up"
 assert r["cache"]["status"] == "up", "cache is not up"
 EOF
 
-$register || exit 0
+$auth_checks || exit 0
 
-suffix="$(od -An -N5 -tx1 /dev/urandom | tr -d ' \n')"
-password="$(od -An -N18 -tx1 /dev/urandom | tr -d ' \n')"
-username="smoke_$suffix"
-printf '{"email":"%s@example.com","username":"%s","password":"%s","device_name":"smoke test"}' \
-    "$username" "$username" "$password" >"$work/register.json"
-
-status="$(curl -sS --max-time 15 -o "$work/registered.json" -w '%{http_code}' \
-    -X POST "$base/api/v1/auth/register" \
-    -H 'Content-Type: application/json' --data-binary "@$work/register.json")"
-[[ "$status" == 201 ]] || {
-    echo "smoke-test: register answered HTTP $status" >&2
-    python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("error"))' "$work/registered.json" >&2 || true
+# status METHOD PATH [JSON]: prints the HTTP status, keeps the body in $work/body.
+status() {
+    local args=(-sS --max-time 15 -o "$work/body" -w '%{http_code}' -X "$1" "$base$2")
+    [[ $# -ge 3 ]] && args+=(-H 'Content-Type: application/json' --data-binary "$3")
+    curl "${args[@]}"
+}
+fail() {
+    echo "smoke-test: $1" >&2
+    python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("error"))' "$work/body" >&2 2>/dev/null || true
     exit 1
 }
 
-python3 - "$work/registered.json" "$work/auth.header" <<'EOF'
+# A well-formed token signed by nobody: header.payload.signature, all base64url.
+b64() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+header="$(printf '{"alg":"RS256","kid":"smoke-test","typ":"JWT"}' | b64)"
+payload="$(printf '{"sub":"smoke-test","aud":"smoke-test"}' | b64)"
+signature="$(head -c 64 /dev/urandom | b64)"
+forged="$header.$payload.$signature"
+
+code="$(status POST /api/v1/auth/google "{\"id_token\":\"$forged\",\"platform\":\"android\"}")"
+case "$code" in
+    401) echo "auth: /auth/google rejects a forged Google token" ;;
+    503) fail "/auth/google answered 503: set FIREBASE_PROJECT_ID, and let the API reach www.googleapis.com" ;;
+    *) fail "/auth/google answered HTTP $code to a forged token (expected 401)" ;;
+esac
+
+code="$(status POST /api/v1/auth/register '{"email":"smoke@example.com","username":"smoke","password":"not-used-anywhere"}')"
+[[ "$code" == 404 || "$code" == 405 ]] || fail "/auth/register answered HTTP $code; password sign-up must not exist"
+echo "auth: password registration is not offered"
+
+code="$(status GET /api/v1/users/me/preferences)"
+[[ "$code" == 401 ]] || fail "/users/me/preferences answered HTTP $code without a session (expected 401)"
+echo "auth: private endpoints refuse anonymous callers"
+
+code="$(status GET /api/v1/onboarding/languages)"
+[[ "$code" == 200 ]] || fail "/onboarding/languages answered HTTP $code"
+python3 - "$work/body" <<'EOF2'
 import json
 import sys
 
-data = json.load(open(sys.argv[1]))["data"]
-with open(sys.argv[2], "w") as f:
-    f.write(f"Authorization: Bearer {data['access_token']}\n")
-EOF
-
-curl -fsS --max-time 10 -H "@$work/auth.header" "$base/api/v1/auth/me" >"$work/me.json"
-python3 - "$work/me.json" "$username" <<'EOF'
-import json
-import sys
-
-me = json.load(open(sys.argv[1]))["data"]
-assert me["username"] == sys.argv[2], f"unexpected user {me['username']!r}"
-print(f"auth: registered and read back {me['username']}")
-EOF
+languages = json.load(open(sys.argv[1]))["data"]
+assert languages, "no onboarding languages"
+print(f"onboarding: {len(languages)} languages offered")
+EOF2
 echo "smoke-test: OK"

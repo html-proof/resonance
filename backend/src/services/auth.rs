@@ -1,5 +1,10 @@
-//! Authentication flows: registration, login, refresh-token rotation with reuse
-//! detection, logout and password changes.
+//! Authentication: Google sign-in through Firebase, refresh-token rotation
+//! with reuse detection, and logout.
+//!
+//! Google is the only way to sign in. The client signs in with the Firebase
+//! SDK and exchanges the Firebase ID token for a Resonance session at
+//! `POST /auth/google`. The Firebase UID is the account's permanent identity:
+//! the same UID always reaches the same account on every device.
 //!
 //! A *session* is a refresh-token family created at sign-in. Access tokens carry
 //! the session id (`sid`); revoking the family invalidates the session within
@@ -9,23 +14,26 @@
 use std::time::Duration;
 
 use chrono::Utc;
+use rand::Rng;
 use uuid::Uuid;
 
 use crate::{
     auth::{
-        AuthUser,
+        firebase::FirebaseIdentity,
         jwt::IssuedToken,
-        password::{hash_password, verify_password},
         tokens::{generate_token, hash_token, looks_like_token},
     },
     cache::keys::{self, ttl},
     error::{AppError, AppResult},
     middleware::rate_limit::{self, Rule},
     models::{
-        auth::{ChangePasswordRequest, LoginRequest, RegisterRequest},
-        user::{Platform, UserDto},
+        auth::GoogleSignInRequest,
+        user::{Platform, UserDto, UserRecord},
     },
-    repositories::{devices, refresh_tokens, users},
+    repositories::{
+        devices, refresh_tokens,
+        users::{self, NewGoogleUser},
+    },
     state::AppState,
 };
 
@@ -43,6 +51,12 @@ pub struct IssuedSession {
     pub device_id: Option<Uuid>,
 }
 
+pub struct SignIn {
+    pub user: UserDto,
+    pub session: IssuedSession,
+    pub is_new_user: bool,
+}
+
 fn default_device_name(platform: Platform) -> &'static str {
     match platform {
         Platform::Web => "Web browser",
@@ -50,21 +64,6 @@ fn default_device_name(platform: Platform) -> &'static str {
         Platform::Ios => "iOS device",
         Platform::Other => "Unknown device",
     }
-}
-
-fn map_unique_violation(error: sqlx::Error) -> AppError {
-    if let sqlx::Error::Database(db) = &error
-        && db.code().as_deref() == Some("23505")
-    {
-        let constraint = db.constraint().unwrap_or_default();
-        if constraint.contains("email") {
-            return AppError::Conflict("An account with this email already exists".into());
-        }
-        if constraint.contains("username") {
-            return AppError::Conflict("This username is already taken".into());
-        }
-    }
-    error.into()
 }
 
 async fn load_user(state: &AppState, user_id: Uuid) -> AppResult<UserDto> {
@@ -97,66 +96,163 @@ async fn start_session(
     })
 }
 
-pub async fn register(
-    state: &AppState,
-    req: RegisterRequest,
-    client: &ClientInfo,
-) -> AppResult<(UserDto, IssuedSession)> {
-    let limits = state.config.rate_limit;
-    rate_limit::check(
-        state,
-        Rule::new("register", limits.registrations_per_hour, Duration::from_secs(3600)),
-        &client.ip,
-    )
-    .await?;
-
-    let (email_taken, username_taken) = users::identifiers_taken(&state.db, &req.email, &req.username).await?;
-    if email_taken {
-        return Err(AppError::Conflict("An account with this email already exists".into()));
+/// A username derived from the Google profile: lowercase letters, digits,
+/// `_` and `.`, 3-24 characters. Usernames are display handles only.
+pub fn username_base(email: Option<&str>, name: Option<&str>) -> String {
+    let source = email.and_then(|e| e.split('@').next()).filter(|s| !s.is_empty()).or(name).unwrap_or("listener");
+    let mut base: String = source
+        .chars()
+        .filter_map(|c| {
+            let c = c.to_ascii_lowercase();
+            if c.is_ascii_alphanumeric() || c == '_' {
+                Some(c)
+            } else if c == '.' || c == '-' || c == ' ' || c == '+' {
+                Some('_')
+            } else {
+                None
+            }
+        })
+        .collect();
+    while base.contains("__") {
+        base = base.replace("__", "_");
     }
-    if username_taken {
-        return Err(AppError::Conflict("This username is already taken".into()));
+    let mut base = base.trim_matches('_').chars().take(24).collect::<String>();
+    if base.chars().count() < 3 {
+        base = format!("listener{base}");
     }
-
-    let password_hash = hash_password(req.password).await?;
-    let device_name = req.device_name.as_deref().unwrap_or(default_device_name(req.platform));
-
-    let mut tx = state.db.begin().await?;
-    let user_id =
-        users::create(&mut tx, &req.email, &req.username, &password_hash).await.map_err(map_unique_violation)?;
-    let device_id = devices::create(&mut *tx, user_id, device_name, req.platform, client.user_agent.as_deref()).await?;
-    let session = start_session(state, &mut tx, user_id, device_id).await?;
-    tx.commit().await?;
-
-    tracing::info!(%user_id, platform = req.platform.as_str(), "user registered");
-    Ok((load_user(state, user_id).await?, session))
+    base.trim_end_matches('_').to_owned()
 }
 
-pub async fn login(state: &AppState, req: LoginRequest, client: &ClientInfo) -> AppResult<(UserDto, IssuedSession)> {
-    let limit = state.config.rate_limit.login_attempts_per_15_minutes;
-    let window = Duration::from_secs(15 * 60);
-    // Per IP (covers credential stuffing across many accounts) and per IP+account.
-    rate_limit::check(state, Rule::new("login-ip", limit.saturating_mul(3), window), &client.ip).await?;
-    rate_limit::check(state, Rule::new("login", limit, window), &format!("{}:{}", client.ip, req.email)).await?;
+async fn unique_username(state: &AppState, identity: &FirebaseIdentity) -> AppResult<String> {
+    let base = username_base(identity.email.as_deref(), identity.name.as_deref());
+    if !users::username_taken(&state.db, &base).await? {
+        return Ok(base);
+    }
+    for _ in 0..8 {
+        let candidate = format!("{base}_{:04}", rand::thread_rng().gen_range(0..10_000));
+        if !users::username_taken(&state.db, &candidate).await? {
+            return Ok(candidate);
+        }
+    }
+    Ok(format!("{base}_{}", &Uuid::new_v4().simple().to_string()[..8]))
+}
 
-    let user = users::find_by_email(&state.db, &req.email).await?;
-    let verified = verify_password(req.password, user.as_ref().map(|u| u.password_hash.clone())).await?;
-    let Some(user) = user.filter(|_| verified) else {
-        tracing::info!(ip = %client.ip, "failed login attempt");
-        return Err(AppError::Unauthorized("Invalid email or password".into()));
+fn is_unique_violation(error: &sqlx::Error) -> bool {
+    matches!(error, sqlx::Error::Database(db) if db.code().as_deref() == Some("23505"))
+}
+
+/// Signs in with a verified Firebase identity, creating the account on first
+/// use. Returns the account, a new session and whether the account is new.
+pub async fn google_sign_in(state: &AppState, req: GoogleSignInRequest, client: &ClientInfo) -> AppResult<SignIn> {
+    let rule = Rule::new("sign-in", state.config.rate_limit.sign_ins_per_15_minutes, Duration::from_secs(15 * 60));
+    rate_limit::check(state, rule, &client.ip).await?;
+
+    let identity = state.firebase.verify(&req.id_token).await.inspect_err(|error| {
+        tracing::info!(ip = %client.ip, %error, "rejected Google sign-in token");
+    })?;
+    let device_name = req.device_name.as_deref().unwrap_or(default_device_name(req.platform));
+
+    // A concurrent first sign-in with the same UID loses the unique-index
+    // race; retrying finds the account the other request created.
+    for attempt in 0..2 {
+        let username = unique_username(state, &identity).await?;
+        match sign_in_once(state, &identity, &username, device_name, req.platform, client).await {
+            Err(AppError::Internal(error))
+                if attempt == 0 && error.downcast_ref::<sqlx::Error>().is_some_and(is_unique_violation) =>
+            {
+                tracing::debug!("concurrent first sign-in; retrying");
+            }
+            other => return other,
+        }
+    }
+    Err(AppError::Conflict("Sign-in conflicted with another request; please try again".into()))
+}
+
+async fn sign_in_once(
+    state: &AppState,
+    identity: &FirebaseIdentity,
+    username: &str,
+    device_name: &str,
+    platform: Platform,
+    client: &ClientInfo,
+) -> AppResult<SignIn> {
+    let mut tx = state.db.begin().await?;
+    let (user_id, is_new_user) = match users::find_by_firebase_uid(&mut tx, &identity.uid).await? {
+        Some(user) => (active(user)?, false),
+        None => match link_legacy_account(&mut tx, identity).await? {
+            Some(user) => (active(user)?, false),
+            None => {
+                let email = identity.email.as_deref().unwrap_or_default();
+                let new_user = NewGoogleUser {
+                    firebase_uid: &identity.uid,
+                    email: if email.is_empty() { "unknown@users.noreply" } else { email },
+                    username,
+                    display_name: identity.name.as_deref().map(|n| truncate(n, 64)),
+                    avatar_url: identity.picture.as_deref().filter(|p| p.len() <= 2048),
+                    default_language: &state.config.default_language,
+                };
+                let id = users::create_google_user(&mut tx, &new_user).await.map_err(db_error)?;
+                (id, true)
+            }
+        },
     };
+    if !is_new_user {
+        users::record_sign_in(
+            &mut tx,
+            user_id,
+            identity.email.as_deref(),
+            identity.picture.as_deref().filter(|p| p.len() <= 2048),
+        )
+        .await?;
+    }
+    let device_id = devices::create(&mut *tx, user_id, device_name, platform, client.user_agent.as_deref()).await?;
+    let session = start_session(state, &mut tx, user_id, device_id).await?;
+    tx.commit().await.map_err(db_error)?;
+
+    tracing::info!(%user_id, is_new_user, platform = platform.as_str(), "Google sign-in");
+    Ok(SignIn { user: load_user(state, user_id).await?, session, is_new_user })
+}
+
+fn db_error(error: sqlx::Error) -> AppError {
+    AppError::Internal(anyhow::Error::new(error))
+}
+
+fn truncate(value: &str, max_chars: usize) -> &str {
+    match value.char_indices().nth(max_chars) {
+        Some((index, _)) => &value[..index],
+        None => value,
+    }
+}
+
+fn active(user: UserRecord) -> AppResult<Uuid> {
     if !user.is_active {
         return Err(AppError::Forbidden("This account has been disabled".into()));
     }
+    Ok(user.id)
+}
 
-    let device_name = req.device_name.as_deref().unwrap_or(default_device_name(req.platform));
-    let mut tx = state.db.begin().await?;
-    let device_id = devices::create(&mut *tx, user.id, device_name, req.platform, client.user_agent.as_deref()).await?;
-    let session = start_session(state, &mut tx, user.id, device_id).await?;
-    tx.commit().await?;
-
-    tracing::info!(user_id = %user.id, platform = req.platform.as_str(), "user signed in");
-    Ok((load_user(state, user.id).await?, session))
+/// Links an account created before Google sign-in (email and password) the
+/// first time its owner signs in with Google, so their playlists, favourites
+/// and history carry over. Only a Google-verified address that matches exactly
+/// one unlinked account is linked; afterwards the UID alone identifies it.
+async fn link_legacy_account(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    identity: &FirebaseIdentity,
+) -> AppResult<Option<UserRecord>> {
+    let Some(email) = identity.email.as_deref().filter(|_| identity.email_verified) else {
+        return Ok(None);
+    };
+    let mut candidates = users::find_unlinked_by_email(tx, email).await?;
+    if candidates.len() != 1 {
+        if candidates.len() > 1 {
+            tracing::warn!(matches = candidates.len(), "several legacy accounts share an email; not linking");
+        }
+        return Ok(None);
+    }
+    let user = candidates.remove(0);
+    users::link_firebase_uid(tx, user.id, &identity.uid).await?;
+    tracing::info!(user_id = %user.id, "linked legacy account to Google sign-in");
+    Ok(Some(user))
 }
 
 /// Rotates a refresh token. Presenting an already-rotated token revokes the
@@ -237,28 +333,6 @@ pub async fn logout_with_refresh_token(state: &AppState, token: &str) -> AppResu
     Ok(())
 }
 
-pub async fn change_password(state: &AppState, user: AuthUser, req: ChangePasswordRequest) -> AppResult<()> {
-    let rule = Rule::new("password-change", 10, Duration::from_secs(15 * 60));
-    rate_limit::check(state, rule, &user.user_id.to_string()).await?;
-
-    let record = users::find_by_id(&state.db, user.user_id)
-        .await?
-        .ok_or_else(|| AppError::Unauthorized("Account no longer exists".into()))?;
-    if !verify_password(req.current_password, Some(record.password_hash)).await? {
-        return Err(AppError::field("current_password", "is incorrect"));
-    }
-    let new_hash = hash_password(req.new_password).await?;
-
-    let mut tx = state.db.begin().await?;
-    users::update_password(&mut *tx, user.user_id, &new_hash).await?;
-    // Sign out every other session; the current one stays signed in.
-    let revoked = refresh_tokens::revoke_all_except(&mut *tx, user.user_id, Some(user.session_id)).await?;
-    tx.commit().await?;
-    invalidate_sessions(state, &revoked).await;
-    tracing::info!(user_id = %user.user_id, revoked_sessions = revoked.len(), "password changed");
-    Ok(())
-}
-
 /// Removes cached "session active" flags so revocation takes effect immediately.
 pub async fn invalidate_sessions(state: &AppState, session_ids: &[Uuid]) {
     for sid in session_ids {
@@ -293,4 +367,28 @@ pub fn spawn_token_cleanup(state: AppState) -> tokio::task::JoinHandle<()> {
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn usernames_come_from_the_email_local_part() {
+        assert_eq!(username_base(Some("jane.doe+music@gmail.com"), None), "jane_doe_music");
+        assert_eq!(username_base(Some("ab@x.com"), Some("Anita B")), "listenerab");
+        assert_eq!(username_base(None, Some("Anita Bose")), "anita_bose");
+        assert_eq!(username_base(None, Some("അനിത")), "listener");
+        assert_eq!(username_base(Some("x".repeat(40).as_str()), None).len(), 24);
+        for name in ["_a_", "a__b_c", "..."] {
+            let u = username_base(Some(name), None);
+            assert!(crate::utils::validation::validate_username(&u).is_ok(), "{u}");
+        }
+    }
+
+    #[test]
+    fn truncation_respects_characters() {
+        assert_eq!(truncate("മലയാളം", 3), "മലയ");
+        assert_eq!(truncate("abc", 10), "abc");
+    }
 }

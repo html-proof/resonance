@@ -13,7 +13,7 @@ use crate::{
         SearchType, Song, SongDetail,
     },
     repositories::library,
-    services::users as user_service,
+    services::{recommendations::Signal, users as user_service},
     state::AppState,
     utils::{
         ApiPath, ApiResponse, Validate, ValidatedQuery,
@@ -147,11 +147,21 @@ async fn language_for(state: &AppState, user: AuthUser, requested: Option<String
 )]
 pub async fn search(
     State(state): State<AppState>,
-    _user: AuthUser,
+    user: AuthUser,
     ValidatedQuery(query): ValidatedQuery<SearchQuery>,
 ) -> AppResult<Json<ApiResponse<SearchResults>>> {
     let limit = query.limit.unwrap_or(20);
-    Ok(ApiResponse::ok(state.catalog.search(&query.q, query.kind, limit).await?))
+    let results = state.catalog.search(&query.q, query.kind, limit).await?;
+    // Searching for an artist by name is a (small) taste signal; the query
+    // itself is not stored.
+    if !results.artists.is_empty() {
+        state.signals.send(Signal::Search {
+            user_id: user.user_id,
+            query: results.query.clone(),
+            artists: results.artists.iter().take(5).map(|a| (a.seokey.clone(), a.name.clone())).collect(),
+        });
+    }
+    Ok(ApiResponse::ok(results))
 }
 
 #[utoipa::path(

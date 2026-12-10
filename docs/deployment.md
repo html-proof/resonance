@@ -20,6 +20,7 @@ unless an operator configures a licensed media origin (`PLAYBACK_MODE=secure_lin
 ```sh
 cp .env.example .env
 # Fill in POSTGRES_PASSWORD and JWT_SECRET (openssl rand -hex 24 / -hex 32).
+# FIREBASE_PROJECT_ID is preset to music-app-a7a1c.
 docker compose up -d --build --wait
 curl http://127.0.0.1:8080/api/v1/health
 bash deploy/smoke-test.sh http://127.0.0.1:8080
@@ -32,9 +33,43 @@ check and the docs; everything else answers 404. Put a TLS
 terminator in front of it for anything public: `COOKIE_SECURE=true` is
 required in production.
 
-The databases sit on an `internal` network with no outbound access. Only
-GaanaPy (for the provider) and nginx (for its published port) also join
-`egress`.
+The databases sit on an `internal` network with no outbound access. GaanaPy
+(for the provider), the API (for Google's token-signing keys, below) and nginx
+(for its published port) also join `egress`.
+
+### Google sign-in
+
+Sign-in is Google-only, through Firebase Authentication. Clients send the
+Firebase ID token to `POST /api/v1/auth/google`. The API checks its signature
+against Google's public keys (fetched from `www.googleapis.com` and cached),
+its issuer and audience (`FIREBASE_PROJECT_ID`), expiry and `auth_time`, and
+that the provider is `google.com`. It then issues its own session. Accounts are
+keyed on the Firebase UID, never on email or display name. No Firebase
+service-account key is needed or used.
+
+- Set `FIREBASE_PROJECT_ID` (Compose `.env`, `deploy/k8s/base/config.env`).
+  Production refuses to start without it; elsewhere `/auth/google` answers 503.
+- The API must reach `https://www.googleapis.com` over outbound HTTPS.
+- `DELETE /api/v1/users/me` erases the account and everything tied to it. It
+  needs a Google sign-in for the same UID at most
+  `ACCOUNT_DELETION_MAX_AUTH_AGE_SECS` (default 600) seconds old.
+- The project's Firestore and Storage are unused; deploy the deny-all rules
+  once: `cd firebase && firebase deploy --only firestore:rules,storage`.
+- `deploy/smoke-test.sh` checks that `/auth/google` is configured and rejects
+  a forged token, that password sign-up is gone, and that private endpoints
+  refuse anonymous callers. It creates no account.
+
+### Recommendations
+
+The personalised home (`GET /api/v1/recommendations/home`) is built per
+listener and cached for `RECS_HOME_TTL_SECS`. Plays, skips, likes, follows,
+playlist adds, searches and "not interested" are queued and applied in the
+background by `RECS_SIGNAL_WORKERS` workers to a decayed taste profile; the
+cached home is rebuilt only when that profile changes enough, never on every
+play. An hourly job (`RECS_CF_INTERVAL_SECS`, one replica at a time) computes
+"listeners who play X also play Y" from song pairs shared by at least
+`RECS_CF_MIN_LISTENERS` listeners; it stores no user ids. Listening history
+older than `LISTENING_HISTORY_RETENTION_DAYS` is deleted.
 
 ### Licensed media (optional)
 
@@ -43,6 +78,37 @@ characters) and `PLAYBACK_MEDIA_BASE_URL=https://<host>/media`, nginx serves
 `MEDIA_DIR/<seokey>/<file>` (mounted read-only) to holders of a valid,
 unexpired link that the API signed. Only put media there that you are licensed
 to distribute. Every other mode answers 404 under `/media/`.
+
+### Catalogue sync
+
+Languages, artists, genres and trending lists served under
+`/api/v1/discovery/*` come from the server's own catalogue (`catalog_*`
+tables), which a background job in the API fills from the catalogue provider.
+The first run starts 15 seconds after boot, and later runs follow every 6 hours
+(`CATALOG_*` settings in `backend/.env.example`). With several replicas, only
+one syncs at a time. To fill a fresh database right away:
+
+```sh
+docker compose exec api resonance-api catalog-sync
+```
+
+`catalog_sync_runs` records each run's status, counts and errors. Operators
+manage what clients see with plain SQL; no app release is needed:
+
+- **Add a language:**
+  `INSERT INTO catalog_languages (id, name, provider_name, source) VALUES ('tulu', 'Tulu', 'Tulu', 'manual');`
+  It is synced on the next run and listed once it has tracks.
+- **Hide a language:** set `is_active = false`.
+- **Order languages:** lower `sort_order` values are listed first.
+- **Native name and artwork:** set `native_name` and `image_url`.
+
+The job paces its requests (`CATALOG_SYNC_REQUEST_DELAY_MS`, 2 s by default)
+and only uses the provider's regular endpoints. It stops a run as soon as the
+provider reports itself unavailable. GaanaPy answers "not found" when the
+provider refuses its requests, so the job also stops after
+`CATALOG_SYNC_MAX_MISSES_IN_A_ROW` such answers in a row. A stopped run hides
+nothing, and `catalog_sync_runs` records it as `partial` or `failed`. Confirm that your catalogue provider's terms
+permit this use before you enable it in production.
 
 ## Kubernetes
 
@@ -148,12 +214,13 @@ required reviewers if each deploy should wait for approval) and set:
 
 | Variable | Value |
 | --- | --- |
-| `RESONANCE_HOST` | Public host name, e.g. `music.example.com`. |
+| `RESONANCE_HOST` | Public host name, e.g. `music.example.com`. Also add it to Firebase **Authentication → Settings → Authorised domains** if the web app is served there. |
 | `RESONANCE_GATEWAY_NAME` | Parent Gateway (default `gateway`). |
 | `RESONANCE_GATEWAY_NAMESPACE` | Its namespace (default `gateway-system`). |
 | `RESONANCE_CORS_ALLOWED_ORIGINS` | Optional, comma-separated browser origins. |
 
-Other API settings (playback mode, quality list, Swagger) live in
+Other API settings (Firebase project, recommendations, playback mode,
+quality list, Swagger) live in `deploy/k8s/base/config.env`, overridden by
 `deploy/k8s/overlays/production/config.env`.
 
 ### Runner usage

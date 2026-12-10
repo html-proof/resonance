@@ -55,18 +55,26 @@ pub async fn favorite_subset<'e>(
         .await
 }
 
-pub async fn insert_history<'e>(
-    db: impl PgExecutor<'e>,
-    user_id: Uuid,
-    seokey: &str,
-    session_id: Option<Uuid>,
-    progress_seconds: i32,
-    duration_seconds: Option<i32>,
-    completed: bool,
-) -> sqlx::Result<()> {
+/// One finished or abandoned play, as stored in `listening_history`.
+pub struct HistoryEntry<'a> {
+    pub user_id: Uuid,
+    pub seokey: &'a str,
+    pub session_id: Option<Uuid>,
+    pub progress_seconds: i32,
+    pub duration_seconds: Option<i32>,
+    pub completed: bool,
+    pub skipped: bool,
+    /// What the play came from (`album`, `recommendation`, ...).
+    pub source: Option<&'a str>,
+}
+
+pub async fn insert_history<'e>(db: impl PgExecutor<'e>, entry: HistoryEntry<'_>) -> sqlx::Result<()> {
+    let HistoryEntry { user_id, seokey, session_id, progress_seconds, duration_seconds, completed, skipped, source } =
+        entry;
     sqlx::query(
-        "INSERT INTO listening_history (user_id, song_seokey, session_id, progress_seconds, duration_seconds, completed) \
-         VALUES ($1, $2, $3, $4, $5, $6)",
+        "INSERT INTO listening_history \
+            (user_id, song_seokey, session_id, progress_seconds, duration_seconds, completed, skipped, source) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
     )
     .bind(user_id)
     .bind(seokey)
@@ -74,6 +82,8 @@ pub async fn insert_history<'e>(
     .bind(progress_seconds.max(0))
     .bind(duration_seconds)
     .bind(completed)
+    .bind(skipped)
+    .bind(source)
     .execute(db)
     .await?;
     Ok(())

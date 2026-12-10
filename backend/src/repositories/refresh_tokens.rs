@@ -109,6 +109,14 @@ pub async fn families_for_device<'e>(
         .await
 }
 
+/// Every session family of a user (used before deleting the account).
+pub async fn families_for_user<'e>(db: impl PgExecutor<'e>, user_id: Uuid) -> sqlx::Result<Vec<Uuid>> {
+    sqlx::query_scalar("SELECT DISTINCT family_id FROM refresh_tokens WHERE user_id = $1")
+        .bind(user_id)
+        .fetch_all(db)
+        .await
+}
+
 /// True when the sign-in session still has a usable refresh token and the user is active.
 pub async fn session_active<'e>(db: impl PgExecutor<'e>, family_id: Uuid, user_id: Uuid) -> sqlx::Result<bool> {
     sqlx::query_scalar(
