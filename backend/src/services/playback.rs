@@ -22,6 +22,7 @@ use crate::{
     },
     services::{
         queue::{Advance, AdvanceReason, PlayQueue, Previous},
+        recommendations::{PlayOutcome, Signal},
         users,
     },
     state::AppState,
@@ -141,29 +142,51 @@ async fn view(state: &AppState, record: SessionRecord, queue_ended: bool) -> App
     Ok(PlaybackSessionView { session, current_song: song, playback, queue_ended })
 }
 
+/// How a play ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ending {
+    Completed,
+    /// The listener moved on (skip, next, picked another queue item).
+    Skipped,
+    /// Stopped, ended the session or replaced the queue.
+    Stopped,
+}
+
+/// Writes the play to the history (if long enough) and returns the listening
+/// signal to send once the transaction has committed.
+#[allow(clippy::too_many_arguments)]
 async fn record_play(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     user_id: Uuid,
-    session_id: Uuid,
+    record: &SessionRecord,
     seokey: &str,
     progress: u32,
     duration: Option<u32>,
-    completed: bool,
-) -> AppResult<()> {
+    ending: Ending,
+) -> AppResult<Option<Signal>> {
+    let completed = ending == Ending::Completed;
+    let outcome = PlayOutcome::classify(progress, duration, completed, ending == Ending::Skipped);
     if completed || progress >= MIN_HISTORY_SECONDS {
         let progress = if completed { duration.unwrap_or(progress) } else { progress };
         library::insert_history(
             &mut **tx,
-            user_id,
-            seokey,
-            Some(session_id),
-            progress as i32,
-            duration.map(|d| d as i32),
-            completed,
+            library::HistoryEntry {
+                user_id,
+                seokey,
+                session_id: Some(record.id),
+                progress_seconds: progress as i32,
+                duration_seconds: duration.map(|d| d as i32),
+                completed,
+                skipped: outcome.is_skip(),
+                source: record.context_type.as_deref(),
+            },
         )
         .await?;
+    } else if !outcome.is_skip() {
+        // A few seconds without skipping says nothing either way.
+        return Ok(None);
     }
-    Ok(())
+    Ok(Some(Signal::Play { user_id, seokey: seokey.to_owned(), outcome, at: chrono::Utc::now() }))
 }
 
 pub async fn create(
@@ -238,6 +261,9 @@ pub async fn update(
         draft.duration = Some(duration);
     }
     let (position_before, duration_before) = (draft.progress, draft.duration);
+    // Jumping elsewhere in the same queue or pressing "next" is moving on;
+    // replacing the queue is starting something new.
+    let moved_on = req.queue.is_none() && (req.queue_index.is_some() || req.action == Some(QueueAction::Next));
     {
         let mut rng = rng();
         if let Some(items) = req.queue {
@@ -277,8 +303,12 @@ pub async fn update(
     }
 
     let current = queue.current().ok_or_else(|| AppError::validation("The queue is empty"))?.to_owned();
+    let mut signal = None;
     if current != record.song_seokey {
-        record_play(&mut tx, user.user_id, id, &record.song_seokey, position_before, duration_before, false).await?;
+        let ending = if moved_on { Ending::Skipped } else { Ending::Stopped };
+        signal =
+            record_play(&mut tx, user.user_id, &record, &record.song_seokey, position_before, duration_before, ending)
+                .await?;
         library::touch_recently_played(&mut *tx, user.user_id, "song", &current).await?;
         draft.progress = 0;
         draft.duration = None;
@@ -286,6 +316,9 @@ pub async fn update(
 
     let updated = playback_sessions::update(&mut tx, id, &draft.write(&queue)?).await?;
     tx.commit().await?;
+    if let Some(signal) = signal {
+        state.signals.send(signal);
+    }
     view(state, updated, queue_ended).await
 }
 
@@ -301,6 +334,7 @@ pub async fn event(state: &AppState, user: AuthUser, req: PlaybackEventRequest) 
     let position = req.position_seconds;
     let song = record.song_seokey.clone();
     let mut queue_ended = false;
+    let mut signal = None;
 
     let advance_reason = match req.event {
         PlaybackEventType::Play | PlaybackEventType::Resume => {
@@ -318,7 +352,8 @@ pub async fn event(state: &AppState, user: AuthUser, req: PlaybackEventRequest) 
             None
         }
         PlaybackEventType::Stop => {
-            record_play(&mut tx, user.user_id, record.id, &song, position, draft.duration, false).await?;
+            signal =
+                record_play(&mut tx, user.user_id, &record, &song, position, draft.duration, Ending::Stopped).await?;
             draft.state = PlaybackState::Stopped;
             draft.progress = position;
             None
@@ -335,11 +370,13 @@ pub async fn event(state: &AppState, user: AuthUser, req: PlaybackEventRequest) 
             None
         }
         PlaybackEventType::Complete => {
-            record_play(&mut tx, user.user_id, record.id, &song, position, draft.duration, true).await?;
+            signal =
+                record_play(&mut tx, user.user_id, &record, &song, position, draft.duration, Ending::Completed).await?;
             Some(AdvanceReason::TrackEnded)
         }
         PlaybackEventType::Skip => {
-            record_play(&mut tx, user.user_id, record.id, &song, position, draft.duration, false).await?;
+            signal =
+                record_play(&mut tx, user.user_id, &record, &song, position, draft.duration, Ending::Skipped).await?;
             Some(AdvanceReason::UserSkip)
         }
     };
@@ -366,6 +403,9 @@ pub async fn event(state: &AppState, user: AuthUser, req: PlaybackEventRequest) 
 
     let updated = playback_sessions::update(&mut tx, record.id, &draft.write(&queue)?).await?;
     tx.commit().await?;
+    if let Some(signal) = signal {
+        state.signals.send(signal);
+    }
     view(state, updated, queue_ended).await
 }
 
@@ -397,19 +437,23 @@ pub async fn end(state: &AppState, user: AuthUser, id: Uuid) -> AppResult<()> {
     let mut tx = state.db.begin().await?;
     let record = playback_sessions::find_for_update(&mut tx, id, user.user_id).await?.ok_or_else(not_found)?;
     let state_now = PlaybackState::parse(&record.playback_state);
+    let mut signal = None;
     if !matches!(state_now, PlaybackState::Completed | PlaybackState::Stopped) {
-        record_play(
+        signal = record_play(
             &mut tx,
             user.user_id,
-            id,
+            &record,
             &record.song_seokey,
             record.progress_seconds.max(0) as u32,
             record.duration_seconds.map(|d| d.max(0) as u32),
-            false,
+            Ending::Stopped,
         )
         .await?;
     }
     playback_sessions::delete(&mut *tx, id, user.user_id).await?;
     tx.commit().await?;
+    if let Some(signal) = signal {
+        state.signals.send(signal);
+    }
     Ok(())
 }

@@ -5,17 +5,29 @@ use uuid::Uuid;
 use super::user::{Platform, UserDto};
 use crate::{
     error::{AppError, AppResult},
-    utils::validation::{Validate, optional_text, validate_email, validate_password, validate_username},
+    utils::validation::{Validate, optional_text},
 };
 
+/// Longest ID token accepted (Firebase tokens are about 1 KB).
+const MAX_ID_TOKEN_LEN: usize = 8 * 1024;
+
+fn validate_id_token(token: &mut String) -> AppResult<()> {
+    *token = token.trim().to_owned();
+    if token.is_empty() {
+        return Err(AppError::field("id_token", "is required"));
+    }
+    if token.len() > MAX_ID_TOKEN_LEN || token.split('.').count() != 3 {
+        return Err(AppError::field("id_token", "is not a Firebase ID token"));
+    }
+    Ok(())
+}
+
+/// `POST /auth/google`: the Firebase ID token the client obtained by signing in
+/// with Google. The same call signs in existing users and creates new ones.
 #[derive(Debug, Clone, Deserialize, ToSchema)]
-pub struct RegisterRequest {
-    #[schema(example = "listener@example.com")]
-    pub email: String,
-    #[schema(example = "listener")]
-    pub username: String,
-    #[schema(example = "correct horse 42", format = Password)]
-    pub password: String,
+pub struct GoogleSignInRequest {
+    /// Firebase Authentication ID token (`User.getIdToken()`).
+    pub id_token: String,
     /// `web` receives the refresh token as an HttpOnly cookie; other platforms
     /// receive it in the response body.
     #[serde(default)]
@@ -24,35 +36,24 @@ pub struct RegisterRequest {
     pub device_name: Option<String>,
 }
 
-impl Validate for RegisterRequest {
+impl Validate for GoogleSignInRequest {
     fn validate(&mut self) -> AppResult<()> {
-        self.email = validate_email(&self.email).map_err(|e| AppError::field("email", e))?;
-        self.username = validate_username(&self.username).map_err(|e| AppError::field("username", e))?;
-        validate_password(&self.password).map_err(|e| AppError::field("password", e))?;
+        validate_id_token(&mut self.id_token)?;
         self.device_name = optional_text("device_name", self.device_name.take(), 100)?;
         Ok(())
     }
 }
 
+/// `DELETE /users/me`: a fresh Firebase ID token proves the account owner
+/// signed in again just now (a stolen access token alone cannot delete).
 #[derive(Debug, Clone, Deserialize, ToSchema)]
-pub struct LoginRequest {
-    #[schema(example = "listener@example.com")]
-    pub email: String,
-    #[schema(format = Password)]
-    pub password: String,
-    #[serde(default)]
-    pub platform: Platform,
-    pub device_name: Option<String>,
+pub struct DeleteAccountRequest {
+    pub id_token: String,
 }
 
-impl Validate for LoginRequest {
+impl Validate for DeleteAccountRequest {
     fn validate(&mut self) -> AppResult<()> {
-        self.email = validate_email(&self.email).map_err(|e| AppError::field("email", e))?;
-        if self.password.is_empty() || self.password.len() > 1024 {
-            return Err(AppError::field("password", "is required"));
-        }
-        self.device_name = optional_text("device_name", self.device_name.take(), 100)?;
-        Ok(())
+        validate_id_token(&mut self.id_token)
     }
 }
 
@@ -63,30 +64,11 @@ pub struct RefreshRequest {
     pub refresh_token: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize, ToSchema)]
-pub struct ChangePasswordRequest {
-    #[schema(format = Password)]
-    pub current_password: String,
-    #[schema(format = Password)]
-    pub new_password: String,
-}
-
-impl Validate for ChangePasswordRequest {
-    fn validate(&mut self) -> AppResult<()> {
-        if self.current_password.is_empty() || self.current_password.len() > 1024 {
-            return Err(AppError::field("current_password", "is required"));
-        }
-        validate_password(&self.new_password).map_err(|e| AppError::field("new_password", e))?;
-        if self.current_password == self.new_password {
-            return Err(AppError::field("new_password", "must differ from the current password"));
-        }
-        Ok(())
-    }
-}
-
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct AuthResponse {
     pub user: UserDto,
+    /// True when this sign-in created the account (show onboarding).
+    pub is_new_user: bool,
     pub access_token: String,
     #[schema(example = "Bearer")]
     pub token_type: String,
@@ -119,34 +101,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn register_normalises_email() {
-        let mut req = RegisterRequest {
-            email: " Fan@Example.com".into(),
-            username: "fan_1".into(),
-            password: "password123".into(),
-            platform: Platform::Web,
+    fn sign_in_request_is_normalised() {
+        let mut req = GoogleSignInRequest {
+            id_token: "  a.b.c ".into(),
+            platform: Platform::Android,
             device_name: Some("  ".into()),
         };
         req.validate().unwrap();
-        assert_eq!(req.email, "fan@example.com");
+        assert_eq!(req.id_token, "a.b.c");
         assert_eq!(req.device_name, None);
     }
 
     #[test]
-    fn register_rejects_weak_password() {
-        let mut req = RegisterRequest {
-            email: "fan@example.com".into(),
-            username: "fan_1".into(),
-            password: "password".into(),
-            platform: Platform::Android,
-            device_name: None,
-        };
-        assert!(req.validate().is_err());
-    }
-
-    #[test]
-    fn change_password_requires_new_value() {
-        let mut req = ChangePasswordRequest { current_password: "same1234".into(), new_password: "same1234".into() };
-        assert!(req.validate().is_err());
+    fn rejects_values_that_are_not_tokens() {
+        for token in ["", "   ", "abc", "a.b", "a.b.c.d"] {
+            let mut req = GoogleSignInRequest { id_token: token.into(), platform: Platform::Web, device_name: None };
+            assert!(req.validate().is_err(), "{token:?}");
+        }
+        let mut long = DeleteAccountRequest { id_token: format!("{}.b.c", "a".repeat(MAX_ID_TOKEN_LEN)) };
+        assert!(long.validate().is_err());
     }
 }

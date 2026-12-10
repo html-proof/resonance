@@ -1,0 +1,15 @@
+targets:
+  $default:
+    builders:
+      json_serializable:
+        options:
+          # The Rust API uses snake_case for every JSON field.
+          field_rename: snake
+          explicit_to_json: true
+          # Absent and null mean different things in PATCH bodies, so nulls
+          # are never sent.
+          include_if_null: false
+          checked: false
+      freezed:
+        options:
+          format: true

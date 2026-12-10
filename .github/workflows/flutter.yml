@@ -1,0 +1,52 @@
+name: Flutter
+
+# Format, static analysis and the test suite for flutter_app/. The tests run
+# against an in-memory API; the live-API contract tests (test/live) skip
+# themselves without RESONANCE_LIVE_* settings, as they do here.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "flutter_app/**"
+      - ".github/workflows/flutter.yml"
+  pull_request:
+    paths:
+      - "flutter_app/**"
+      - ".github/workflows/flutter.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: flutter-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # Keep in step with the version the app is developed on (README).
+  FLUTTER_VERSION: 3.47.0
+
+defaults:
+  run:
+    working-directory: flutter_app
+
+jobs:
+  check:
+    name: format, analyze and test
+    runs-on: instabox-medium
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+      - name: flutter pub get
+        run: flutter pub get --enforce-lockfile
+      - name: dart format
+        run: dart format --output=none --set-exit-if-changed lib test
+      - name: flutter analyze
+        run: flutter analyze
+      - name: flutter test
+        run: flutter test

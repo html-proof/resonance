@@ -17,7 +17,6 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"
-argon2 = "0.5"
 axum = { version = "0.8", features = ["macros"] }
 axum-extra = { version = "0.12", features = ["cookie"] }
 base64 = "0.23"
@@ -73,6 +72,9 @@ tls = ["sqlx/tls-rustls", "reqwest/rustls-tls"]
 
 [dev-dependencies]
 http-body-util = "0.1"
+# Tests sign Firebase-style ID tokens with PEM keys; the API itself only
+# verifies tokens, so PEM support stays out of the release build.
+jsonwebtoken = { version = "10", default-features = false, features = ["rust_crypto", "use_pem"] }
 wiremock = "0.6"
 
 [profile.release]

@@ -1,9 +1,12 @@
 pub mod auth;
+pub mod discovery;
 pub mod health;
 pub mod library;
 pub mod music;
+pub mod onboarding;
 pub mod playback;
 pub mod playlists;
+pub mod recommendations;
 pub mod users;
 
 use std::time::Duration;
@@ -53,10 +56,13 @@ pub fn build_router(state: AppState) -> Router {
     let api = Router::new()
         .nest("/auth", auth::router())
         .nest("/music", music::router())
+        .nest("/discovery", discovery::router())
         .nest("/playback", playback::router())
         .nest("/playlists", playlists::router())
         .nest("/library", library::router())
         .nest("/users", users::router())
+        .nest("/onboarding", onboarding::router())
+        .nest("/recommendations", recommendations::router())
         .route("/health", get(health::ready))
         .fallback(api_not_found)
         .method_not_allowed_fallback(method_not_allowed)

@@ -15,6 +15,7 @@ use crate::{
         music::Artist,
     },
     repositories::{library, playlists},
+    services::recommendations::Signal,
     state::AppState,
     utils::{PageMeta, PageRequest},
 };
@@ -34,6 +35,9 @@ pub async fn add_favorite(state: &AppState, user_id: Uuid, seokey: String) -> Ap
     // Only songs that exist in the catalogue can be favourited.
     state.catalog.song(&seokey).await?;
     let created = library::add_favorite(&state.db, user_id, &seokey).await?;
+    if created {
+        state.signals.send(Signal::Favorite { user_id, seokey: seokey.clone(), added: true });
+    }
     Ok(AddFavoriteResponse { song_seokey: seokey, created })
 }
 
@@ -41,6 +45,7 @@ pub async fn remove_favorite(state: &AppState, user_id: Uuid, seokey: &str) -> A
     if !library::remove_favorite(&state.db, user_id, seokey).await? {
         return Err(AppError::NotFound("Song is not in your favourites".into()));
     }
+    state.signals.send(Signal::Favorite { user_id, seokey: seokey.to_owned(), added: false });
     Ok(())
 }
 
@@ -182,13 +187,28 @@ pub async fn followed_artists(
 }
 
 pub async fn follow(state: &AppState, user_id: Uuid, seokey: &str) -> AppResult<bool> {
-    state.catalog.artist(seokey, 1, 1).await?;
-    Ok(library::follow(&state.db, user_id, seokey).await?)
+    let artist = state.catalog.artist(seokey, 1, 1).await?;
+    let created = library::follow(&state.db, user_id, seokey).await?;
+    if created {
+        state.signals.send(Signal::Follow {
+            user_id,
+            artist_seokey: seokey.to_owned(),
+            artist_name: Some(artist.name),
+            followed: true,
+        });
+    }
+    Ok(created)
 }
 
 pub async fn unfollow(state: &AppState, user_id: Uuid, seokey: &str) -> AppResult<()> {
     if !library::unfollow(&state.db, user_id, seokey).await? {
         return Err(AppError::NotFound("You are not following this artist".into()));
     }
+    state.signals.send(Signal::Follow {
+        user_id,
+        artist_seokey: seokey.to_owned(),
+        artist_name: None,
+        followed: false,
+    });
     Ok(())
 }

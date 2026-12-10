@@ -154,6 +154,8 @@ pub enum ContextType {
     Chart,
     Search,
     Library,
+    /// A personalised home shelf; `id` is the section id (`made-for-you`, `daily-mix-1`).
+    Recommendation,
 }
 
 impl ContextType {
@@ -165,6 +167,7 @@ impl ContextType {
             Self::Chart => "chart",
             Self::Search => "search",
             Self::Library => "library",
+            Self::Recommendation => "recommendation",
         }
     }
 
@@ -176,6 +179,7 @@ impl ContextType {
             "chart" => Some(Self::Chart),
             "search" => Some(Self::Search),
             "library" => Some(Self::Library),
+            "recommendation" => Some(Self::Recommendation),
             _ => None,
         }
     }
@@ -187,7 +191,7 @@ impl ContextType {
             Self::Artist => Some("artist"),
             Self::Playlist => Some("playlist"),
             Self::Chart => Some("chart"),
-            Self::Search | Self::Library => None,
+            Self::Search | Self::Library | Self::Recommendation => None,
         }
     }
 }
@@ -211,7 +215,7 @@ impl PlaybackContext {
             (ContextType::Album | ContextType::Artist | ContextType::Chart | ContextType::Playlist, None) => {
                 return Err(AppError::field("context.id", "is required for this context type"));
             }
-            (ContextType::Search | ContextType::Library, Some(id)) if id.len() > 200 => {
+            (ContextType::Search | ContextType::Library | ContextType::Recommendation, Some(id)) if id.len() > 200 => {
                 return Err(AppError::field("context.id", "must be at most 200 characters"));
             }
             _ => {}

@@ -181,6 +181,7 @@ jobs:
           {
             echo "POSTGRES_PASSWORD=$(openssl rand -hex 24)"
             echo "JWT_SECRET=$(openssl rand -hex 32)"
+            echo "FIREBASE_PROJECT_ID=music-app-a7a1c"
             echo "HTTP_PORT=18080"
           } >.env
           # api and gaanapy are the loaded archives; only nginx is built here.
@@ -415,7 +416,7 @@ jobs:
         if: steps.cluster.outputs.configured == 'true' && vars.RESONANCE_HOST != ''
         env:
           RESONANCE_HOST: ${{ vars.RESONANCE_HOST }}
-        run: bash deploy/smoke-test.sh "https://$RESONANCE_HOST" --skip-register
+        run: bash deploy/smoke-test.sh "https://$RESONANCE_HOST"
 
       - name: Remove credentials
         if: always()

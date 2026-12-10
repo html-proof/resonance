@@ -78,6 +78,25 @@ services:
       CACHE_PREFIX: resonance
       GAANAPY_BASE_URL: http://gaanapy:8000/
       JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET in .env}
+      # Google sign-in (Firebase Authentication) is the only sign-in method.
+      FIREBASE_PROJECT_ID: ${FIREBASE_PROJECT_ID:?set FIREBASE_PROJECT_ID in .env}
+      ACCOUNT_DELETION_MAX_AUTH_AGE_SECS: ${ACCOUNT_DELETION_MAX_AUTH_AGE_SECS:-600}
+      RECS_HOME_TTL_SECS: ${RECS_HOME_TTL_SECS:-1800}
+      RECS_CF_MIN_LISTENERS: ${RECS_CF_MIN_LISTENERS:-3}
+      RECS_CF_INTERVAL_SECS: ${RECS_CF_INTERVAL_SECS:-3600}
+      # Catalogue sync behind /api/v1/discovery/* (docs/deployment.md). Empty
+      # values use the API's defaults.
+      DEFAULT_LANGUAGE: ${DEFAULT_LANGUAGE:-}
+      CATALOG_SYNC_ENABLED: ${CATALOG_SYNC_ENABLED:-}
+      CATALOG_SYNC_INTERVAL_SECS: ${CATALOG_SYNC_INTERVAL_SECS:-}
+      CATALOG_SEED_LANGUAGES: ${CATALOG_SEED_LANGUAGES:-}
+      CATALOG_MAX_LANGUAGES: ${CATALOG_MAX_LANGUAGES:-}
+      CATALOG_TRACKS_PER_LANGUAGE: ${CATALOG_TRACKS_PER_LANGUAGE:-}
+      CATALOG_ARTIST_DETAILS_PER_RUN: ${CATALOG_ARTIST_DETAILS_PER_RUN:-}
+      CATALOG_SIMILAR_ARTISTS_PER_RUN: ${CATALOG_SIMILAR_ARTISTS_PER_RUN:-}
+      CATALOG_AVAILABILITY_CHECKS_PER_RUN: ${CATALOG_AVAILABILITY_CHECKS_PER_RUN:-}
+      CATALOG_SYNC_REQUEST_DELAY_MS: ${CATALOG_SYNC_REQUEST_DELAY_MS:-}
+      CATALOG_SYNC_MAX_MISSES_IN_A_ROW: ${CATALOG_SYNC_MAX_MISSES_IN_A_ROW:-}
       COOKIE_SECURE: ${COOKIE_SECURE:-true}
       COOKIE_DOMAIN: ${COOKIE_DOMAIN:-}
       CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-}
@@ -89,7 +108,9 @@ services:
       PLAYBACK_MEDIA_PROBE_URL: http://nginx:8080/media/
       PLAYBACK_SIGNING_SECRET: ${PLAYBACK_SIGNING_SECRET:-}
       PLAYBACK_QUALITIES: ${PLAYBACK_QUALITIES:-low,medium,high}
-    networks: [internal]
+    # egress: Google sign-in tokens are verified with Google's public keys,
+    # fetched over HTTPS from www.googleapis.com (cached per their max-age).
+    networks: [internal, egress]
 
   nginx:
     <<: *hardening

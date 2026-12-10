@@ -10,19 +10,20 @@ use crate::{
     utils::validation::{Validate, optional_image_url, optional_text, validate_language, validate_username},
 };
 
-/// Row of `users`. Never serialised directly (contains the password hash).
+/// Row of `users`. Never serialised directly.
 #[derive(Debug, Clone, FromRow)]
 pub struct UserRecord {
     pub id: Uuid,
     pub email: String,
     pub username: String,
-    pub password_hash: String,
+    /// Permanent Firebase identity; `None` only for accounts created before
+    /// Google sign-in that have not signed in since.
+    pub firebase_uid: Option<String>,
     pub is_active: bool,
     pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
 }
 
-/// Joined `users` + `user_profiles` row.
+/// Joined `users` + `user_profiles` + `user_preferences` row.
 #[derive(Debug, Clone, FromRow)]
 pub struct UserProfileRecord {
     pub id: Uuid,
@@ -30,14 +31,17 @@ pub struct UserProfileRecord {
     pub username: String,
     pub is_active: bool,
     pub created_at: DateTime<Utc>,
+    pub last_login_at: Option<DateTime<Utc>>,
     pub display_name: Option<String>,
     pub bio: Option<String>,
     pub avatar_url: Option<String>,
     pub country: Option<String>,
+    pub onboarding_completed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct UserDto {
+    /// Resonance account id. Stable: it is bound to the Firebase UID.
     pub id: Uuid,
     #[schema(example = "listener@example.com")]
     pub email: String,
@@ -48,7 +52,10 @@ pub struct UserDto {
     pub avatar_url: Option<String>,
     /// ISO 3166-1 alpha-2 country code.
     pub country: Option<String>,
+    /// False until the first-run onboarding is finished or skipped.
+    pub onboarding_completed: bool,
     pub created_at: DateTime<Utc>,
+    pub last_login_at: Option<DateTime<Utc>>,
 }
 
 impl From<UserProfileRecord> for UserDto {
@@ -61,7 +68,9 @@ impl From<UserProfileRecord> for UserDto {
             bio: r.bio,
             avatar_url: r.avatar_url,
             country: r.country,
+            onboarding_completed: r.onboarding_completed,
             created_at: r.created_at,
+            last_login_at: r.last_login_at,
         }
     }
 }

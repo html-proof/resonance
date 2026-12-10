@@ -3,8 +3,10 @@
 //! Each test gets a fresh PostgreSQL database from `#[sqlx::test]` (migrations
 //! applied), an in-memory cache and a wiremock server standing in for GaanaPy,
 //! loaded with fixtures captured from a real GaanaPy instance (stream URLs
-//! replaced by `example.invalid` placeholders). No Gaana account or network
-//! access is needed.
+//! replaced by `example.invalid` placeholders). The same mock server serves a
+//! test JWKS, so Google sign-in works with ID tokens minted here from the
+//! throwaway key in `tests/fixtures/firebase`. No Gaana or Google account and
+//! no network access is needed.
 #![allow(dead_code)]
 
 use axum::{
@@ -13,6 +15,7 @@ use axum::{
     http::{HeaderMap, HeaderValue, Method, Request, StatusCode, header},
 };
 use http_body_util::BodyExt;
+use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use resonance_api::{AppState, Config, build_router, cache::Cache};
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -22,7 +25,53 @@ use wiremock::{
     matchers::{method, path, query_param},
 };
 
-pub const PASSWORD: &str = "correct horse 42";
+pub const FIREBASE_PROJECT: &str = "resonance-test";
+pub const FIREBASE_KID: &str = "resonance-test-key-1";
+
+fn firebase_file(name: &str) -> String {
+    let file = format!("{}/tests/fixtures/firebase/{name}", env!("CARGO_MANIFEST_DIR"));
+    std::fs::read_to_string(&file).unwrap_or_else(|e| panic!("reading {file}: {e}"))
+}
+
+/// Claims of a Google sign-in ID token as Firebase issues them.
+pub fn id_token_claims(uid: &str) -> Value {
+    let now = chrono::Utc::now().timestamp();
+    json!({
+        "iss": format!("https://securetoken.google.com/{FIREBASE_PROJECT}"),
+        "aud": FIREBASE_PROJECT,
+        "sub": uid,
+        "user_id": uid,
+        "iat": now - 5,
+        "exp": now + 3600,
+        "auth_time": now - 5,
+        "email": format!("{uid}@example.com"),
+        "email_verified": true,
+        "name": format!("{uid} listener"),
+        "picture": format!("https://lh3.googleusercontent.com/a/{uid}"),
+        "firebase": { "sign_in_provider": "google.com", "identities": { "google.com": [format!("g-{uid}")] } }
+    })
+}
+
+/// Signs claims with the test key the mocked JWKS publishes.
+pub fn sign_id_token(claims: &Value) -> String {
+    sign_id_token_with(claims, &firebase_file("test-signing-key.pem"), FIREBASE_KID)
+}
+
+pub fn sign_id_token_with(claims: &Value, pem: &str, kid: &str) -> String {
+    let mut header = Header::new(Algorithm::RS256);
+    header.kid = Some(kid.to_owned());
+    encode(&header, claims, &EncodingKey::from_rsa_pem(pem.as_bytes()).expect("test key")).expect("sign")
+}
+
+/// A key the JWKS does not publish (forged tokens).
+pub fn untrusted_key() -> String {
+    firebase_file("untrusted-signing-key.pem")
+}
+
+/// A valid Google sign-in ID token for the Firebase user `uid`.
+pub fn id_token(uid: &str) -> String {
+    sign_id_token(&id_token_claims(uid))
+}
 
 pub fn fixture(name: &str) -> Value {
     let file = format!("{}/tests/fixtures/gaanapy/{name}.json", env!("CARGO_MANIFEST_DIR"));
@@ -92,9 +141,23 @@ impl TestApp {
         let gaana = MockServer::start().await;
         let mut config = Config::for_tests(String::new(), &gaana.uri());
         configure(&mut config);
+        Mock::given(method("GET"))
+            .and(path("/firebase-jwks"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("cache-control", "public, max-age=3600")
+                    .set_body_raw(firebase_file("jwks.json"), "application/json"),
+            )
+            .mount(&gaana)
+            .await;
         let state = AppState::new(config, pool, Cache::memory("test")).expect("state");
         let router = build_router(state.clone());
         Self { router, state, gaana }
+    }
+
+    /// Waits until queued listening signals have been applied to taste.
+    pub async fn settle(&self) {
+        self.state.signals.flush().await;
     }
 
     pub fn db(&self) -> &PgPool {
@@ -173,34 +236,47 @@ impl TestApp {
         self.request(Method::DELETE, uri, Some(token), None).await
     }
 
-    /// Registers `username` as an Android client (refresh token in the body).
-    pub async fn register(&self, username: &str) -> Session {
-        let response = self
-            .request(
-                Method::POST,
-                "/api/v1/auth/register",
-                None,
-                Some(json!({
-                    "email": format!("{username}@example.com"),
-                    "username": username,
-                    "password": PASSWORD,
-                    "platform": "android",
-                    "device_name": "Integration test"
-                })),
-            )
-            .await;
-        assert_eq!(response.status, StatusCode::CREATED, "register failed: {}", response.text);
+    /// `POST /auth/google` with an ID token.
+    pub async fn google(&self, id_token: &str, platform: &str) -> TestResponse {
+        self.request(
+            Method::POST,
+            "/api/v1/auth/google",
+            None,
+            Some(json!({ "id_token": id_token, "platform": platform, "device_name": "Integration test" })),
+        )
+        .await
+    }
+
+    /// Signs the Firebase user `uid` in with Google as an Android client
+    /// (refresh token in the body). Creates the account on first use.
+    pub async fn sign_in(&self, uid: &str) -> Session {
+        let response = self.google(&id_token(uid), "android").await;
+        assert_eq!(response.status, StatusCode::OK, "Google sign-in failed: {}", response.text);
         session_from(&response)
     }
 
-    pub async fn login(&self, username: &str, password: &str) -> TestResponse {
-        self.request(
-            Method::POST,
-            "/api/v1/auth/login",
-            None,
-            Some(json!({ "email": format!("{username}@example.com"), "password": password, "platform": "android" })),
-        )
-        .await
+    /// A new listener (Google account `username`), signed in.
+    pub async fn register(&self, username: &str) -> Session {
+        let response = self.google(&id_token(username), "android").await;
+        assert_eq!(response.status, StatusCode::OK, "Google sign-in failed: {}", response.text);
+        assert_eq!(response.data()["is_new_user"], true, "{username} already existed");
+        session_from(&response)
+    }
+
+    /// A new listener who has finished onboarding with these choices.
+    pub async fn onboarded(&self, username: &str, languages: &[&str], genres: &[&str]) -> Session {
+        let session = self.register(username).await;
+        let response = self
+            .put(
+                "/api/v1/users/me/preferences",
+                &session.access,
+                json!({ "languages": languages, "genres": genres, "complete_onboarding": true }),
+            )
+            .await;
+        assert_eq!(response.status, StatusCode::OK, "onboarding failed: {}", response.text);
+        // Let the background worker apply the choices before the test goes on.
+        self.settle().await;
+        session
     }
 }
 

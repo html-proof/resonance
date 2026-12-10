@@ -19,6 +19,7 @@ use crate::{
         },
     },
     repositories::playlists,
+    services::recommendations::Signal,
     state::AppState,
     utils::{PageMeta, PageRequest},
 };
@@ -56,6 +57,7 @@ pub async fn create(state: &AppState, user_id: Uuid, req: CreatePlaylistRequest)
         req.is_public,
     )
     .await?;
+    state.signals.send(Signal::PlaylistCreated { user_id, name: req.name.clone() });
     load(state, id, user_id).await
 }
 
@@ -167,6 +169,9 @@ pub async fn add_tracks(
         playlists::touch(&mut tx, id).await?;
     }
     tx.commit().await?;
+    if !added.is_empty() {
+        state.signals.send(Signal::PlaylistAdd { user_id, seokeys: added.clone() });
+    }
 
     Ok(AddTracksResponse { track_count: count + added.len() as i64, added, skipped_duplicates: skipped })
 }

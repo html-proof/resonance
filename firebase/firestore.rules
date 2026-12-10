@@ -1,0 +1,12 @@
+rules_version = '2';
+
+// Resonance keeps every user record in PostgreSQL behind its own API; the
+// clients never read or write Firestore. Deny everything so a mistakenly
+// enabled database cannot leak or accept data.
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
