@@ -52,7 +52,7 @@ use crate::{
         preferences::{self, PreferencesRecord},
         taste::{self, RecommendationWrite, TasteRow},
     },
-    services::users,
+    services::{catalog_fallback, users},
     state::AppState,
     utils::{PageMeta, PageRequest},
 };
@@ -68,6 +68,9 @@ const MAX_ARTISTS_SHELF: usize = 12;
 /// Languages whose trending songs and releases are fetched.
 const SOURCED_LANGUAGES: usize = 3;
 const FETCH_CONCURRENCY: usize = 6;
+/// Popular catalogue tracks a genre shelf is picked from when the provider's
+/// genre search has nothing.
+const STORED_GENRE_POOL: u32 = 300;
 /// Rebuilds a listener can force, per five minutes.
 const REFRESH_LIMIT: u32 = 6;
 
@@ -165,7 +168,7 @@ pub async fn history(
 ) -> AppResult<(Vec<RecommendationHistoryEntry>, PageMeta)> {
     let (records, total) = taste::list_recommendations(&state.db, user_id, page.limit(), page.offset()).await?;
     let keys: Vec<String> = records.iter().map(|r| r.song_seokey.clone()).collect();
-    let mut songs = state.catalog.songs(&keys).await;
+    let mut songs = catalog_fallback::songs(state, &keys).await;
     let items = records
         .into_iter()
         .map(|r| RecommendationHistoryEntry {
@@ -349,51 +352,90 @@ struct Plan<'a> {
     genres: Vec<(String, String, &'static str)>,
 }
 
+/// An artist with top tracks: the provider's page, or the synced
+/// catalogue's when the provider has no tracks for them.
+async fn artist_with_tracks(state: &AppState, seokey: &str, limit: u32) -> Option<Artist> {
+    let provider = soft("artist", state.catalog.artist(seokey, limit, 1).await);
+    if provider.as_ref().is_some_and(|a| a.top_tracks.as_ref().is_some_and(|t| !t.is_empty())) {
+        return provider;
+    }
+    catalog_fallback::artist(state, seokey, limit).await.or(provider)
+}
+
+/// Popular catalogue tracks of `language` in genre `id`, for when the
+/// provider's genre search has nothing.
+async fn stored_genre_songs(state: &AppState, id: &str, language: &str, limit: usize) -> Vec<Song> {
+    catalog_fallback::popular_tracks(state, language, STORED_GENRE_POOL)
+        .await
+        .into_iter()
+        .filter(|song| song_genres(&song.genres).iter().any(|(genre, _)| genre == id))
+        .take(limit)
+        .collect()
+}
+
+/// Every source asks the provider first. When it has nothing (it answers
+/// "not found" when its CDN blocks it), the source falls back to what the
+/// catalogue sync stored, so the home is never empty while the catalogue
+/// has music.
 async fn gather(state: &AppState, plan: Plan<'_>, profile: &TasteProfile) -> Gathered {
     let catalog = &state.catalog;
     let liked_set: HashSet<&str> = plan.liked.iter().map(String::as_str).collect();
     let mut jobs: Vec<Job<'_>> = Vec::new();
     for seokey in &plan.liked {
-        jobs.push(Box::pin(async move { soft("artist", catalog.artist(seokey, 20, 1).await).map(Fetched::Liked) }));
+        jobs.push(Box::pin(async move { artist_with_tracks(state, seokey, 20).await.map(Fetched::Liked) }));
     }
     for seokey in &plan.history_artists {
-        jobs.push(Box::pin(
-            async move { soft("artist", catalog.artist(seokey, 10, 1).await).map(Fetched::HistoryArtist) },
-        ));
+        jobs.push(Box::pin(async move { artist_with_tracks(state, seokey, 10).await.map(Fetched::HistoryArtist) }));
     }
     for (seokey, name) in &plan.similar_seeds {
         let liked_set = &liked_set;
         jobs.push(Box::pin(async move {
-            let similar = soft("similar artists", catalog.similar_artists(seokey, 8).await)?;
+            let mut similar = soft("similar artists", catalog.similar_artists(seokey, 8).await).unwrap_or_default();
+            if similar.is_empty() {
+                similar = catalog_fallback::similar_artists(state, seokey, 8).await;
+            }
             let picks: Vec<Artist> = similar
                 .into_iter()
                 .filter(|a| !liked_set.contains(a.seokey.as_str()) && profile.artist(&a.seokey) > -0.3)
                 .take(3)
                 .collect();
-            let mut fetched = Vec::with_capacity(picks.len());
+            let mut artists = Vec::with_capacity(picks.len());
             for artist in &picks {
-                fetched.push(catalog.artist(&artist.seokey, 10, 1).await);
+                artists.extend(artist_with_tracks(state, &artist.seokey, 10).await);
             }
-            let artists = fetched.into_iter().filter_map(|r| soft("similar artist", r)).collect();
             Some(Fetched::Similar { of: name.clone(), artists })
         }));
     }
     for language in plan.languages.iter().take(SOURCED_LANGUAGES) {
         jobs.push(Box::pin(async move {
-            let songs = soft("trending", catalog.trending(language, 30).await)?;
-            Some(Fetched::Trending { language: language.clone(), songs })
+            let mut songs = soft("trending", catalog.trending(language, 30).await).unwrap_or_default();
+            if songs.is_empty() {
+                songs = catalog_fallback::trending(state, language, 30).await;
+            }
+            // A language with nothing trending leaves its shelf to the next one.
+            (!songs.is_empty()).then(|| Fetched::Trending { language: language.clone(), songs })
         }));
         jobs.push(Box::pin(async move {
-            let releases = soft("new releases", catalog.new_releases(language, 20).await)?;
-            Some(Fetched::Releases { language: language.clone(), songs: releases.tracks, albums: releases.albums })
+            let (mut songs, mut albums) = soft("new releases", catalog.new_releases(language, 20).await)
+                .map(|r| (r.tracks, r.albums))
+                .unwrap_or_default();
+            if songs.is_empty() && albums.is_empty() {
+                (songs, albums) = catalog_fallback::new_releases(state, language, 20).await;
+            }
+            Some(Fetched::Releases { language: language.clone(), songs, albums })
         }));
     }
     if let Some(language) = plan.languages.first() {
         for (id, label, term) in &plan.genres {
             jobs.push(Box::pin(async move {
                 let query = format!("{term} {language}");
-                let results = soft("genre search", catalog.search(&query, SearchType::Songs, 15).await)?;
-                Some(Fetched::Genre { id: id.clone(), label: label.clone(), songs: results.songs })
+                let mut songs = soft("genre search", catalog.search(&query, SearchType::Songs, 15).await)
+                    .map(|r| r.songs)
+                    .unwrap_or_default();
+                if songs.is_empty() {
+                    songs = stored_genre_songs(state, id, language, 15).await;
+                }
+                Some(Fetched::Genre { id: id.clone(), label: label.clone(), songs })
             }));
         }
     }
@@ -461,7 +503,7 @@ async fn collaborative(state: &AppState, seeds: &[String]) -> (Vec<Candidate>, H
     };
     let mut keys: Vec<String> = seeds.to_vec();
     keys.extend(neighbors.iter().map(|(_, neighbor, _)| neighbor.clone()));
-    let songs = state.catalog.songs(&keys).await;
+    let songs = catalog_fallback::songs(state, &keys).await;
     let strongest = neighbors.iter().map(|(_, _, s)| *s).fold(0.0_f64, f64::max);
     let candidates = neighbors
         .iter()
@@ -1004,7 +1046,7 @@ async fn history_sections(state: &AppState, user_id: Uuid) -> AppResult<Vec<Home
     }
     let mut keys = unfinished.clone();
     keys.extend(recent.iter().cloned());
-    let songs = state.catalog.songs(&keys).await;
+    let songs = catalog_fallback::songs(state, &keys).await;
     let shelf = |keys: &[String], reason: &str| -> Vec<RecommendedSong> {
         keys.iter()
             .filter_map(|k| songs.get(k))

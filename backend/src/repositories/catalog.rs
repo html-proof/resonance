@@ -747,3 +747,105 @@ pub async fn search_tracks(db: &PgPool, query: &str, languages: &[String], limit
     .await?;
     Ok(rows.into_iter().map(|Json(song)| song).collect())
 }
+
+// ---------------------------------------------------------------------------
+// Fallback reads (services::catalog_fallback): what the catalogue knows when
+// the provider answers nothing.
+// ---------------------------------------------------------------------------
+
+/// Available tracks in `languages` (all when empty), most popular first.
+pub async fn popular_tracks(db: &PgPool, languages: &[String], limit: i64) -> sqlx::Result<Vec<Song>> {
+    let rows: Vec<Json<Song>> = sqlx::query_scalar(
+        "SELECT t.song FROM catalog_tracks t \
+         WHERE t.is_available AND (cardinality($1::text[]) = 0 OR t.language_id = ANY($1)) \
+         ORDER BY t.popularity DESC, t.seokey \
+         LIMIT $2",
+    )
+    .bind(languages)
+    .bind(limit)
+    .fetch_all(db)
+    .await?;
+    Ok(rows.into_iter().map(|Json(song)| song).collect())
+}
+
+/// Available tracks in `languages` with a known release date, newest first.
+pub async fn newest_tracks(db: &PgPool, languages: &[String], limit: i64) -> sqlx::Result<Vec<Song>> {
+    let rows: Vec<Json<Song>> = sqlx::query_scalar(
+        "SELECT t.song FROM catalog_tracks t \
+         WHERE t.is_available AND t.release_date IS NOT NULL \
+           AND (cardinality($1::text[]) = 0 OR t.language_id = ANY($1)) \
+         ORDER BY t.release_date DESC, t.popularity DESC, t.seokey \
+         LIMIT $2",
+    )
+    .bind(languages)
+    .bind(limit)
+    .fetch_all(db)
+    .await?;
+    Ok(rows.into_iter().map(|Json(song)| song).collect())
+}
+
+/// Available albums in `languages`, newest first.
+pub async fn newest_albums(db: &PgPool, languages: &[String], limit: i64) -> sqlx::Result<Vec<Album>> {
+    let rows: Vec<Json<Album>> = sqlx::query_scalar(
+        "SELECT a.album FROM catalog_albums a \
+         WHERE a.is_available AND (cardinality($1::text[]) = 0 OR a.language_id = ANY($1)) \
+         ORDER BY a.release_date DESC NULLS LAST, a.popularity DESC, a.seokey \
+         LIMIT $2",
+    )
+    .bind(languages)
+    .bind(limit)
+    .fetch_all(db)
+    .await?;
+    Ok(rows.into_iter().map(|Json(album)| album).collect())
+}
+
+/// An available artist.
+pub async fn available_artist(db: &PgPool, seokey: &str) -> sqlx::Result<Option<ArtistRow>> {
+    sqlx::query_as::<_, ArtistRow>(&format!(
+        "SELECT {ARTIST_COLUMNS} FROM catalog_artists a WHERE a.seokey = $1 AND a.is_available"
+    ))
+    .bind(seokey)
+    .fetch_optional(db)
+    .await
+}
+
+/// Available tracks crediting `artist`: lead credits first, then by popularity.
+pub async fn artist_tracks(db: &PgPool, artist: &str, limit: i64) -> sqlx::Result<Vec<Song>> {
+    let rows: Vec<Json<Song>> = sqlx::query_scalar(
+        "SELECT t.song FROM catalog_track_artists ta \
+         JOIN catalog_tracks t ON t.seokey = ta.track_seokey \
+         WHERE ta.artist_seokey = $1 AND t.is_available \
+         ORDER BY ta.position, t.popularity DESC, t.seokey \
+         LIMIT $2",
+    )
+    .bind(artist)
+    .bind(limit)
+    .fetch_all(db)
+    .await?;
+    Ok(rows.into_iter().map(|Json(song)| song).collect())
+}
+
+/// Available artists similar to `artist`, closest first.
+pub async fn similar_artists(db: &PgPool, artist: &str, limit: i64) -> sqlx::Result<Vec<ArtistRow>> {
+    sqlx::query_as::<_, ArtistRow>(&format!(
+        "SELECT {ARTIST_COLUMNS} FROM catalog_artist_similar s \
+         JOIN catalog_artists a ON a.seokey = s.similar_seokey \
+         WHERE s.artist_seokey = $1 AND a.is_available \
+         ORDER BY s.rank, a.seokey \
+         LIMIT $2"
+    ))
+    .bind(artist)
+    .bind(limit)
+    .fetch_all(db)
+    .await
+}
+
+/// Available tracks by seokey (unknown or hidden ones are skipped).
+pub async fn tracks_by_seokeys(db: &PgPool, seokeys: &[String]) -> sqlx::Result<Vec<Song>> {
+    let rows: Vec<Json<Song>> =
+        sqlx::query_scalar("SELECT t.song FROM catalog_tracks t WHERE t.seokey = ANY($1) AND t.is_available")
+            .bind(seokeys)
+            .fetch_all(db)
+            .await?;
+    Ok(rows.into_iter().map(|Json(song)| song).collect())
+}
