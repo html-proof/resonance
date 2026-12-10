@@ -1,0 +1,10 @@
+rules_version = '2';
+
+// Resonance does not store files in Cloud Storage. Deny all client access.
+service firebase.storage {
+  match /b/{bucket}/o {
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}
