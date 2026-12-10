@@ -19,7 +19,7 @@ use crate::{
         },
     },
     repositories::playlists,
-    services::recommendations::Signal,
+    services::{catalog_fallback, recommendations::Signal},
     state::AppState,
     utils::{PageMeta, PageRequest},
 };
@@ -76,7 +76,7 @@ pub async fn detail(
     let playlist = load(state, id, viewer).await?;
     let records = playlists::tracks(&state.db, id, page).await?;
     let keys: Vec<String> = records.iter().map(|r| r.song_seokey.clone()).collect();
-    let mut songs = state.catalog.songs(&keys).await;
+    let mut songs = catalog_fallback::songs(state, &keys).await;
 
     let tracks: Vec<PlaylistTrackDto> = records
         .into_iter()
@@ -120,11 +120,12 @@ pub async fn delete(state: &AppState, id: Uuid, user_id: Uuid) -> AppResult<()> 
     Ok(())
 }
 
-/// Verifies that every seokey exists in the catalogue (provider errors propagate).
+/// Verifies that every seokey exists at the provider or in the synced
+/// catalogue (provider errors propagate when the catalogue lacks the song).
 async fn ensure_songs_exist(state: &AppState, keys: &[String]) -> AppResult<()> {
     let results: Vec<(String, AppResult<()>)> = stream::iter(keys.iter().cloned())
         .map(|key| async move {
-            let result = state.catalog.song(&key).await.map(|_| ());
+            let result = catalog_fallback::song(state, &key).await.map(|_| ());
             (key, result)
         })
         .buffer_unordered(state.config.gaana.hydrate_concurrency)

@@ -21,6 +21,7 @@ use crate::{
         playback_sessions::{self, SessionRecord, SessionWrite},
     },
     services::{
+        catalog_fallback,
         queue::{Advance, AdvanceReason, PlayQueue, Previous},
         recommendations::{PlayOutcome, Signal},
         users,
@@ -121,7 +122,7 @@ impl Draft {
 async fn view(state: &AppState, record: SessionRecord, queue_ended: bool) -> AppResult<PlaybackSessionView> {
     let queue = queue_of(&record);
     let session = to_dto(&record, &queue);
-    let song = match state.catalog.song(&record.song_seokey).await {
+    let song = match catalog_fallback::song(state, &record.song_seokey).await {
         Ok(song) => Some(song),
         Err(AppError::NotFound(_)) => None,
         Err(error) => {
@@ -194,7 +195,7 @@ pub async fn create(
     user: AuthUser,
     req: CreatePlaybackSessionRequest,
 ) -> AppResult<PlaybackSessionView> {
-    let song = state.catalog.song(&req.song_seokey).await?;
+    let song = catalog_fallback::song(state, &req.song_seokey).await?;
     let quality = match req.quality {
         Some(q) => q,
         None => users::settings(state, user.user_id).await?.audio_quality,

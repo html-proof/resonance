@@ -422,6 +422,8 @@ impl Run<'_> {
         let limit = self.config.availability_checks_per_run as i64;
         for seokey in repo::tracks_to_recheck(&self.state.db, older_than, limit).await? {
             self.pace().await;
+            // Provider only: the catalogue fallback would answer from the
+            // very row being re-checked, and nothing would be marked missing.
             match self.state.catalog.song(&seokey).await {
                 Ok(song) => {
                     self.answered();

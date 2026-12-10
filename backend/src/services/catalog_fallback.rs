@@ -2,20 +2,27 @@
 //!
 //! GaanaPy answers "not found" when the provider's CDN refuses it, at times
 //! to everything but the charts. Features that read the provider live (the
-//! personal home and onboarding) use these reads when the provider has
-//! nothing, so they keep working from what the last sync stored. A database
-//! error is logged and read as "nothing stored": a fallback never turns a
-//! degraded answer into a failed one.
+//! personal home, onboarding, and every song lookup behind playback, the
+//! library, playlists, song pages and taste learning) use these reads when
+//! the provider has nothing, so they keep working from what the last sync
+//! stored. A database error is logged and read as "nothing stored": a
+//! fallback never turns a degraded answer into a failed one.
+//!
+//! The catalogue sync itself must not use these: it asks the provider
+//! whether stored tracks still exist, and the catalogue would answer "yes".
 
 use std::collections::HashMap;
 
+use sqlx::PgPool;
+
 use crate::{
+    error::AppResult,
     models::{
         discovery::ArtistFilter,
         music::{Album, Artist, Song},
     },
     repositories::catalog::{self as repo, ArtistRow},
-    services::{catalog_normalize::slugify, discovery::artist_dto},
+    services::{catalog::CatalogService, catalog_normalize::slugify, discovery::artist_dto},
     state::AppState,
     utils::PageRequest,
 };
@@ -98,14 +105,43 @@ pub async fn search_artists(state: &AppState, query: &str, limit: u32) -> Vec<Ar
 /// Songs by seokey: the provider's records, and the catalogue's for songs
 /// the provider would not return. Unknown songs are left out.
 pub async fn songs(state: &AppState, seokeys: &[String]) -> HashMap<String, Song> {
-    let mut found = state.catalog.songs(seokeys).await;
+    find_songs(&state.db, &state.catalog, seokeys).await
+}
+
+/// [`songs`] for callers without an [`AppState`] (the signal workers).
+pub async fn find_songs(db: &PgPool, catalog: &CatalogService, seokeys: &[String]) -> HashMap<String, Song> {
+    let mut found = catalog.songs(seokeys).await;
     let mut missing: Vec<String> = seokeys.iter().filter(|k| !found.contains_key(*k)).cloned().collect();
     missing.sort();
     missing.dedup();
     if !missing.is_empty() {
-        for song in soft("songs", repo::tracks_by_seokeys(&state.db, &missing).await) {
+        for song in soft("songs", repo::tracks_by_seokeys(db, &missing).await) {
             found.entry(song.seokey.clone()).or_insert(song);
         }
     }
     found
+}
+
+/// A song by seokey: the provider's record or, when the provider does not
+/// return it, the catalogue's. When neither has it, the provider's error
+/// stands: "not found" for an unknown song, "unavailable" when the provider
+/// is down and the catalogue cannot help.
+pub async fn song(state: &AppState, seokey: &str) -> AppResult<Song> {
+    find_song(&state.db, &state.catalog, seokey).await
+}
+
+/// [`song`] for callers without an [`AppState`] (the signal workers).
+pub async fn find_song(db: &PgPool, catalog: &CatalogService, seokey: &str) -> AppResult<Song> {
+    let error = match catalog.song(seokey).await {
+        Ok(song) => return Ok(song),
+        Err(error) => error,
+    };
+    let stored = soft("song", repo::tracks_by_seokeys(db, &[seokey.to_owned()]).await);
+    match stored.into_iter().next() {
+        Some(song) => {
+            tracing::debug!(seokey, %error, "provider did not return the song; using the catalogue's record");
+            Ok(song)
+        }
+        None => Err(error),
+    }
 }

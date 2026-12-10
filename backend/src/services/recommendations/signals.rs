@@ -29,7 +29,7 @@ use crate::{
         preferences,
         taste::{self, Dimension, TasteDelta},
     },
-    services::catalog::CatalogService,
+    services::{catalog::CatalogService, catalog_fallback},
 };
 
 /// Plays recorded before the personalised home is rebuilt.
@@ -279,7 +279,7 @@ impl Worker {
     }
 
     async fn song(&self, seokey: &str) -> Option<Song> {
-        match self.catalog.song(seokey).await {
+        match catalog_fallback::find_song(&self.db, &self.catalog, seokey).await {
             Ok(song) => Some(song),
             Err(error) => {
                 tracing::debug!(seokey, %error, "song metadata unavailable for signal");
@@ -322,7 +322,7 @@ impl Worker {
                 preferences::bump_taste_version(&self.db, user_id).await?;
             }
             Signal::PlaylistAdd { user_id, seokeys } => {
-                let songs = self.catalog.songs(&seokeys).await;
+                let songs = catalog_fallback::find_songs(&self.db, &self.catalog, &seokeys).await;
                 let mut deltas = Vec::new();
                 for seokey in &seokeys {
                     let song = songs.get(seokey);

@@ -616,6 +616,115 @@ async fn a_blocked_provider_still_gets_new_listeners_onboarded_and_a_home(pool: 
     assert_eq!(recent["songs"][0]["song"]["title"], "Chaleya", "the catalogue's record stands in");
 }
 
+async fn taste_score(app: &TestApp, user_id: &str, dimension: &str, key: &str) -> Option<f64> {
+    sqlx::query_scalar("SELECT score FROM user_taste WHERE user_id = $1::uuid AND dimension = $2 AND key = $3")
+        .bind(user_id)
+        .bind(dimension)
+        .bind(key)
+        .fetch_optional(app.db())
+        .await
+        .unwrap()
+}
+
+#[sqlx::test(migrator = "resonance_api::MIGRATOR")]
+async fn a_blocked_provider_still_plays_saves_and_learns_from_catalogue_songs(pool: PgPool) {
+    let (first, _) = synced_app(pool.clone()).await;
+    drop(first);
+
+    // A fresh process (nothing cached) while the provider refuses everything
+    // but the charts.
+    let later = TestApp::new(pool).await;
+    later.mount_json("/charts", fixture("charts")).await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(fixture("err_404")))
+        .with_priority(10)
+        .mount(&later.gaana)
+        .await;
+    let user = later.register("blocked").await;
+
+    // The song page and a playback session use the catalogue's record.
+    let page = later.get("/api/v1/music/songs/kesariya-hindi", &user.access).await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.text);
+    assert_eq!(page.data()["title"], "Kesariya", "{}", page.text);
+    let session =
+        later.post("/api/v1/playback/sessions", &user.access, json!({ "song_seokey": "kesariya-hindi" })).await;
+    assert_eq!(session.status, StatusCode::CREATED, "{}", session.text);
+    assert_eq!(session.data()["current_song"]["title"], "Kesariya", "{}", session.text);
+    let id = session.data()["session"]["id"].as_str().unwrap().to_owned();
+    let unknown =
+        later.post("/api/v1/playback/sessions", &user.access, json!({ "song_seokey": "nobody-knows-this" })).await;
+    assert_eq!(unknown.status, StatusCode::NOT_FOUND, "songs neither source knows are refused: {}", unknown.text);
+
+    // A completed play teaches the song's artist, not only its seokey.
+    let ended = later
+        .post(
+            "/api/v1/playback/events",
+            &user.access,
+            json!({ "session_id": id, "event": "complete", "position_seconds": 200, "duration_seconds": 200 }),
+        )
+        .await;
+    assert_eq!(ended.status, StatusCode::OK, "{}", ended.text);
+    later.settle().await;
+    let arijit = taste_score(&later, &user.user_id, "artist", "arijit-singh").await;
+    assert!(arijit.is_some_and(|score| score > 0.0), "artist taste after a completed play: {arijit:?}");
+    let history = later.get("/api/v1/library/history", &user.access).await;
+    assert_eq!(history.status, StatusCode::OK, "{}", history.text);
+    assert_eq!(history.data()[0]["song"]["title"], "Kesariya", "{}", history.text);
+
+    // Music recommendations start from that play and offer the catalogue's
+    // artists similar to its lead artist instead of falling back to charts.
+    let recommended = later.get("/api/v1/music/recommendations", &user.access).await;
+    assert_eq!(recommended.status, StatusCode::OK, "{}", recommended.text);
+    assert_eq!(recommended.data()["based_on"]["seokey"], "kesariya-hindi", "{}", recommended.text);
+    let similar: Vec<String> = sqlx::query_scalar(
+        "SELECT a.seokey FROM catalog_artist_similar s JOIN catalog_artists a ON a.seokey = s.similar_seokey \
+         WHERE s.artist_seokey = 'arijit-singh' AND a.is_available ORDER BY s.rank, a.seokey",
+    )
+    .fetch_all(later.db())
+    .await
+    .unwrap();
+    assert!(!similar.is_empty(), "the sync stored artists similar to Arijit Singh");
+    assert_eq!(seokeys(&recommended.data()["artists"]), similar, "{}", recommended.text);
+
+    // Favourites accept and list catalogue songs.
+    let liked = later.post("/api/v1/library/favorites", &user.access, json!({ "song_seokey": "chaleya-hindi" })).await;
+    assert!(liked.status.is_success(), "{}", liked.text);
+    let favourites = later.get("/api/v1/library/favorites", &user.access).await;
+    assert_eq!(favourites.status, StatusCode::OK, "{}", favourites.text);
+    assert_eq!(favourites.data()[0]["song"]["title"], "Chaleya", "{}", favourites.text);
+    let unknown =
+        later.post("/api/v1/library/favorites", &user.access, json!({ "song_seokey": "nobody-knows-this" })).await;
+    assert_eq!(unknown.status, StatusCode::NOT_FOUND, "{}", unknown.text);
+
+    // So do playlists.
+    let playlist = later.post("/api/v1/playlists", &user.access, json!({ "name": "Blocked" })).await;
+    assert_eq!(playlist.status, StatusCode::CREATED, "{}", playlist.text);
+    let playlist_url = format!("/api/v1/playlists/{}", playlist.data()["id"].as_str().unwrap());
+    let added = later
+        .post(
+            &format!("{playlist_url}/tracks"),
+            &user.access,
+            json!({ "song_seokeys": ["kesariya-hindi", "chaleya-hindi"] }),
+        )
+        .await;
+    assert!(added.status.is_success(), "{}", added.text);
+    assert_eq!(added.data()["added"], json!(["kesariya-hindi", "chaleya-hindi"]));
+    let unknown = later
+        .post(&format!("{playlist_url}/tracks"), &user.access, json!({ "song_seokeys": ["nobody-knows-this"] }))
+        .await;
+    assert_eq!(unknown.status, StatusCode::NOT_FOUND, "{}", unknown.text);
+    let detail = later.get(&playlist_url, &user.access).await;
+    assert_eq!(detail.status, StatusCode::OK, "{}", detail.text);
+    let titles: Vec<&str> =
+        detail.data()["tracks"].as_array().unwrap().iter().filter_map(|t| t["song"]["title"].as_str()).collect();
+    assert_eq!(titles, ["Kesariya", "Chaleya"], "{}", detail.text);
+
+    // Shilpa Rao is only on Chaleya: the like and the playlist add taught her.
+    later.settle().await;
+    let shilpa = taste_score(&later, &user.user_id, "artist", "shilpa-rao").await;
+    assert!(shilpa.is_some_and(|score| score > 0.0), "artist taste after a like and a playlist add: {shilpa:?}");
+}
+
 #[sqlx::test(migrator = "resonance_api::MIGRATOR")]
 async fn discovery_requires_sign_in_and_validates_filters(pool: PgPool) {
     let app = TestApp::new(pool).await;

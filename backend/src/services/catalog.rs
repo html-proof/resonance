@@ -155,6 +155,9 @@ impl CatalogService {
         Ok(SearchResults { query: query.to_owned(), songs, albums, artists })
     }
 
+    /// The provider's record of a song (cached). Provider only: features
+    /// use `catalog_fallback::song`, which also reads the synced catalogue;
+    /// the catalogue sync uses this to re-check stored tracks.
     pub async fn song(&self, seokey: &str) -> AppResult<Song> {
         self.cached(keys::song(seokey), ttl::SONG, || async { self.gaana.song_info(seokey).await.map(Song::from) })
             .await
