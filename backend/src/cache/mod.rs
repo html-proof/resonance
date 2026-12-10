@@ -47,7 +47,7 @@ impl Cache {
             let client = redis::Client::open(url)?;
             let mut manager = tokio::time::timeout(Duration::from_secs(5), client.get_connection_manager())
                 .await
-                .map_err(|_| redis::RedisError::from((redis::ErrorKind::IoError, "connection timed out")))??;
+                .map_err(|_| redis::RedisError::from((redis::ErrorKind::Io, "connection timed out")))??;
             redis::cmd("PING").query_async::<String>(&mut manager).await?;
             Ok::<_, redis::RedisError>(manager)
         };
