@@ -4,7 +4,8 @@
 #   docker compose up -d --build --wait
 #
 # Only nginx publishes a port (HTTP_PORT, default 8080 on 127.0.0.1). Put a
-# TLS-terminating proxy or load balancer in front of it for public use.
+# TLS-terminating proxy or load balancer in front of it for public use, and
+# list it in TRUSTED_PROXIES so rate limits see each client, not the proxy.
 name: resonance
 
 x-hardening: &hardening
@@ -123,6 +124,8 @@ services:
     environment:
       PLAYBACK_MODE: ${PLAYBACK_MODE:-disabled}
       PLAYBACK_SIGNING_SECRET: ${PLAYBACK_SIGNING_SECRET:-}
+      # Proxies whose X-Forwarded-For names the client (docs/deployment.md).
+      TRUSTED_PROXIES: ${TRUSTED_PROXIES:-}
     tmpfs: [/tmp]
     volumes:
       # Licensed media, one folder per song seokey (only with secure_link).
