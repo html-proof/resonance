@@ -3,7 +3,7 @@
 # Built from a pinned commit instead of the upstream `:main` image so the API
 # contract Resonance was written against (see docs/architecture.md) cannot
 # change underneath it. Runs unmodified upstream code as a non-root user.
-FROM python:3.13-slim AS source
+FROM python:3.15-slim AS source
 ARG GAANAPY_REPO=https://github.com/ZingyTomato/GaanaPy.git
 ARG GAANAPY_COMMIT=64bf3be068a7df2fce861a930fd6d8202da72449
 RUN apt-get update \
@@ -12,7 +12,7 @@ RUN apt-get update \
 RUN git clone --filter=blob:none "$GAANAPY_REPO" /src \
     && git -C /src checkout --detach "$GAANAPY_COMMIT"
 
-FROM python:3.13-slim
+FROM python:3.15-slim
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1
 WORKDIR /GaanaPy
 COPY --from=source /src/requirements.txt ./requirements.txt
